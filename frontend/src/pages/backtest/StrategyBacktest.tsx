@@ -918,7 +918,7 @@ export function StrategyBacktest() {
     saved ? (saved.exitFill ?? saved.matching ?? 'close_t') : 'open_t+1',
   )
   const [fees, setFees] = useState(saved?.fees ?? '2')
-  const [stampTax, setStampTax] = useState(saved?.stampTax ?? '1')
+  const [stampTax, setStampTax] = useState(saved?.stampTax ?? '0.5')
   const [slippage, setSlippage] = useState(saved?.slippage ?? '5')
   const [maxPositions, setMaxPositions] = useState(saved?.maxPositions ?? '10')
   const [maxExposure, setMaxExposure] = useState(saved?.maxExposure ?? '100')
