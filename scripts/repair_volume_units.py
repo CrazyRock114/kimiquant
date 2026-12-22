@@ -26,11 +26,11 @@ from app.indicators.pipeline import run_pipeline  # noqa: E402
 
 
 def _classify_expr() -> pl.Expr:
-    s = pl.col("amount") / pl.col("volume")
-    l = pl.col("amount") / (pl.col("volume") * 100.0)
+    vwap_sh = pl.col("amount") / pl.col("volume")
+    vwap_lots = pl.col("amount") / (pl.col("volume") * 100.0)
     valid = (pl.col("volume") > 0) & (pl.col("amount") > 0) & (pl.col("low") > 0) & (pl.col("high") > 0)
-    ok_sh = valid & (s >= pl.col("low") * 0.95) & (s <= pl.col("high") * 1.05)
-    ok_l = valid & (l >= pl.col("low") * 0.95) & (l <= pl.col("high") * 1.05)
+    ok_sh = valid & (vwap_sh >= pl.col("low") * 0.95) & (vwap_sh <= pl.col("high") * 1.05)
+    ok_l = valid & (vwap_lots >= pl.col("low") * 0.95) & (vwap_lots <= pl.col("high") * 1.05)
     is_star = pl.col("symbol").str.starts_with("688") | pl.col("symbol").str.starts_with("689")
     return (
         pl.when(ok_l & ~ok_sh).then(pl.lit("lots"))
