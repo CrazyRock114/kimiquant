@@ -44,11 +44,21 @@ def invalidate_cache() -> None:
 
 
 def _latest_enriched_date(repo) -> date | None:
-    """取 enriched 缓存里的最新交易日(矩阵的右端=最新日期)。"""
-    cache = repo._enriched_history_cache  # noqa: SLF001 —— 缓存字段无公开 getter
-    if cache is None or cache.is_empty() or "date" not in cache.columns:
-        return None
-    return cache["date"].max()
+    """取 enriched 最新交易日（优先公开分区元数据接口，兼容低内存不常驻历史缓存模式）。"""
+    fn = getattr(repo, "latest_enriched_date", None)
+    if callable(fn):
+        try:
+            d = fn("stock")
+            if d is not None:
+                return d
+        except Exception:  # noqa: BLE001
+            pass
+    latest_fn = getattr(repo, "get_enriched_latest", None)
+    if callable(latest_fn):
+        _, d = latest_fn()
+        if d is not None:
+            return d
+    return None
 
 
 def _load_concept_map_df(repo, kind: str = "concept") -> tuple[pl.DataFrame, int]:
@@ -144,11 +154,32 @@ def build_rps_rotation(repo, days: int = 12, kind: str = "concept", level: int |
         logger.info("rps_rotation: no %s data (ext dimension not fetched yet)", kind)
         return {"dates": [], "columns": {}, "concept_count": 0}
 
-    # 2. 取最近 N 交易日的个股 change_pct(命中内存缓存)
+    # 2. 取最近 N 交易日的个股 change_pct(命中内存缓存；未启用常驻历史缓存时从 parquet 窄列计算)
     start = latest - timedelta(days=days * 2 + 10)  # 日历天 ≈ 2/3 交易日, 多取余量
     df = repo.get_enriched_range(
         start, latest, columns=["symbol", "date", "change_pct"]
     )
+    if df is None or df.is_empty():
+        from app.markets import cn_a_share_expr
+        from app.parquet import scan_enriched_parquet
+
+        scan_start = start - timedelta(days=15)
+        lf = (
+            scan_enriched_parquet(
+                str(repo.store.data_dir / "kline_daily_enriched" / "**" / "*.parquet")
+            )
+            .filter((pl.col("date") >= scan_start) & (pl.col("date") <= latest) & cn_a_share_expr("symbol"))
+            .select(["symbol", "date", "close"])
+            .sort(["symbol", "date"])
+        )
+        df = (
+            lf.with_columns(
+                (pl.col("close") / pl.col("close").shift(1).over("symbol") - 1).alias("change_pct")
+            )
+            .filter(pl.col("date") >= start)
+            .select(["symbol", "date", "change_pct"])
+            .collect()
+        )
     if df is None or df.is_empty():
         return {"dates": [], "columns": {}, "concept_count": 0}
 

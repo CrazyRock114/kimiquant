@@ -4131,8 +4131,11 @@ def _required_field_for_bound(
 def _apply_bound(mask: np.ndarray, values: np.ndarray, config: dict, prefix: str) -> None:
     minimum = config.get(f"{prefix}_min")
     maximum = config.get(f"{prefix}_max")
-    # 数据源不提供该字段时全为 0（如港美股 SDK 的 amount）→ 不施加过滤，避免误杀
-    if np.all(values == 0):
+    # 字段全局缺失（忽略 NaN 后全为 0，如缺股本源 total_shares 全 0）→ 不施加过滤，避免误杀。
+    # 停牌/休市/跨市场假日缺口在矩阵里是 NaN：若直接用 values == 0 判定，任一缺口都会
+    # 让保护失效，把所有 total_shares=0 的标的按 market_cap=0 全部筛光。
+    zero_safe = np.where(np.isfinite(values), values, 0.0)
+    if np.all(zero_safe == 0):
         return
     if minimum is not None and np.isfinite(values).any():
         mask &= values >= float(minimum)

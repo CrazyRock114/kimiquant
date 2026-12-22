@@ -148,6 +148,42 @@ def normalize_symbol(symbol: str) -> str:
     return s + ".US"
 
 
+# A 股股票代码号段（严格区分股票与 ETF/指数/基金/B股/债券）
+_CN_STOCK_PREFIXES: dict[str, tuple[str, ...]] = {
+    "SH": ("600", "601", "603", "605", "688", "689"),
+    "SZ": ("000", "001", "002", "003", "300", "301"),
+    "BJ": ("43", "83", "87", "920"),
+}
+
+
+def is_cn_a_share_symbol(symbol: str) -> bool:
+    """是否沪深京 A 股股票代码（600000.SH / 000001.SZ / 920344.BJ）。
+
+    排除 .CRYPTO/.HK/.US，也排除 000001.SH 上证指数、510300.SH ETF、
+    900xxx B 股等同样带 SH/SZ 后缀的非股票标的。
+    """
+    s = (symbol or "").strip().upper()
+    code, sep, suffix = s.partition(".")
+    if not sep or len(code) != 6 or not code.isdigit():
+        return False
+    prefixes = _CN_STOCK_PREFIXES.get(suffix)
+    return bool(prefixes) and code.startswith(prefixes)
+
+
+def cn_a_share_expr(col: str = "symbol"):
+    """`is_cn_a_share_symbol` 对应的 Polars 向量化表达式（供 LazyFrame 下推过滤）。"""
+    import polars as pl
+
+    c = pl.col(col).str.to_uppercase()
+    p3 = c.str.slice(0, 3)
+    p2 = c.str.slice(0, 2)
+    return (
+        (c.str.ends_with(".SH") & p3.is_in(["600", "601", "603", "605", "688", "689"]))
+        | (c.str.ends_with(".SZ") & p3.is_in(["000", "001", "002", "003", "300", "301"]))
+        | (c.str.ends_with(".BJ") & (p2.is_in(["43", "83", "87"]) | p3.is_in(["920"])))
+    )
+
+
 def exchanges_for(market: str) -> list[str]:
     return list(get_market(market).exchanges)
 
@@ -214,7 +250,7 @@ def market_limit_pct(
 
     return price_limit_pct(
         symbol,
-        trade_date if trade_date is not None else date.today(),
+        trade_date if trade_date is not None else datetime.now(CN_TZ).date(),
         is_risk_warning=is_risk_warning_name(name),
     ) * 100
 

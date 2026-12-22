@@ -33,6 +33,7 @@ from app.enriched_generation import (
     get_enriched_generation,
 )
 from app.market_time import cn_today
+from app.markets import cn_a_share_expr
 from app.parquet import scan_enriched_parquet
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,53 @@ def daily_dirname(asset_type: str, market: str = "cn") -> str:
     if market == "cn":
         return "kline_daily"
     return f"kline_daily_{market}"
+
+
+_KLINE_COLS = [
+    ("symbol", "VARCHAR"), ("date", "DATE"),
+    ("open", "DOUBLE"), ("high", "DOUBLE"), ("low", "DOUBLE"), ("close", "DOUBLE"),
+    ("volume", "DOUBLE"), ("amount", "DOUBLE"),
+]
+_MINUTE_COLS = [
+    ("symbol", "VARCHAR"), ("datetime", "TIMESTAMP"),
+    ("open", "DOUBLE"), ("high", "DOUBLE"), ("low", "DOUBLE"), ("close", "DOUBLE"),
+    ("volume", "DOUBLE"), ("amount", "DOUBLE"),
+]
+_ADJ_COLS = [("symbol", "VARCHAR"), ("trade_date", "DATE"), ("ex_factor", "DOUBLE")]
+_INST_COLS = [("symbol", "VARCHAR"), ("name", "VARCHAR"), ("code", "VARCHAR"), ("exchange", "VARCHAR")]
+_INST_IDX_COLS = _INST_COLS + [("asset_type", "VARCHAR")]
+
+# 视图名 → (相对 data_dir 的 parquet glob, 空目录兜底 schema)。
+# 空目录也挂同构空视图（WHERE FALSE），保证空目录下 SELECT/COUNT 查询返回 0 行而不是报「视图不存在」。
+_VIEW_SPECS: dict[str, tuple[str, list[tuple[str, str]]]] = {
+    "kline_daily": ("kline_daily/**/*.parquet", _KLINE_COLS),
+    "kline_enriched": ("kline_daily_enriched/**/*.parquet", _KLINE_COLS),
+    "kline_daily_hk": ("kline_daily_hk/**/*.parquet", _KLINE_COLS),
+    "kline_enriched_hk": ("kline_daily_enriched_hk/**/*.parquet", _KLINE_COLS),
+    "kline_daily_us": ("kline_daily_us/**/*.parquet", _KLINE_COLS),
+    "kline_enriched_us": ("kline_daily_enriched_us/**/*.parquet", _KLINE_COLS),
+    "kline_daily_crypto": ("kline_daily_crypto/**/*.parquet", _KLINE_COLS),
+    "kline_enriched_crypto": ("kline_daily_enriched_crypto/**/*.parquet", _KLINE_COLS),
+    "kline_index_daily": ("kline_index_daily/**/*.parquet", _KLINE_COLS),
+    "kline_index_enriched": ("kline_index_enriched/**/*.parquet", _KLINE_COLS),
+    "kline_etf_daily": ("kline_etf_daily/**/*.parquet", _KLINE_COLS),
+    "kline_etf_enriched": ("kline_etf_enriched/**/*.parquet", _KLINE_COLS),
+    "kline_etf_minute": ("kline_etf_minute/**/*.parquet", _MINUTE_COLS),
+    "kline_minute": ("kline_minute/**/*.parquet", _MINUTE_COLS),
+    "adj_factor": ("adj_factor/**/*.parquet", _ADJ_COLS),
+    "adj_factor_etf": ("adj_factor_etf/**/*.parquet", _ADJ_COLS),
+    "instruments": ("instruments/**/*.parquet", _INST_COLS),
+    "instruments_index": ("instruments_index/**/*.parquet", _INST_IDX_COLS),
+    "instruments_etf": ("instruments_etf/**/*.parquet", _INST_IDX_COLS),
+    "instruments_ext": ("instruments_ext/**/*.parquet", [("symbol", "VARCHAR")]),
+    "kline_ext": ("kline_ext/**/*.parquet", [("symbol", "VARCHAR")]),
+    "financials_metrics": ("financials/metrics/*.parquet", [("symbol", "VARCHAR")]),
+    "financials_income": ("financials/income/*.parquet", [("symbol", "VARCHAR")]),
+    "financials_balance_sheet": ("financials/balance_sheet/*.parquet", [("symbol", "VARCHAR")]),
+    "financials_cash_flow": ("financials/cash_flow/*.parquet", [("symbol", "VARCHAR")]),
+    "financials_shares": ("financials/shares/*.parquet", [("symbol", "VARCHAR")]),
+    "depth5": ("depth5/**/*.parquet", [("symbol", "VARCHAR")]),
+}
 
 
 def _last_available_rows(df: pl.DataFrame, cutoff: date) -> pl.DataFrame:
@@ -187,76 +235,29 @@ class DataStore:
         except Exception as e:  # noqa: BLE001
             logger.warning("legacy data migration failed (startup continues): %s", e)
 
-    def _register_views(self) -> None:
-        """把 Parquet 目录挂载为 DuckDB 视图(§7.3)。"""
+    def create_parquet_view(
+        self, name: str, glob_rel: str, schema: list[tuple[str, str]]
+    ) -> None:
+        """挂载单个 parquet 视图；目录无文件时挂载同构空视图，保证查询恒可执行。"""
         d = self.data_dir.as_posix()
-        statements = [
-            f"""CREATE OR REPLACE VIEW kline_daily AS
-                SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched/**/*.parquet', union_by_name=true)""",
-            # 港美股独立存储（多市场扩展）
-            f"""CREATE OR REPLACE VIEW kline_daily_hk AS
-                SELECT * FROM read_parquet('{d}/kline_daily_hk/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched_hk AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched_hk/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_daily_us AS
-                SELECT * FROM read_parquet('{d}/kline_daily_us/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched_us AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched_us/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_daily_crypto AS
-                SELECT * FROM read_parquet('{d}/kline_daily_crypto/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_enriched_crypto AS
-                SELECT * FROM read_parquet('{d}/kline_daily_enriched_crypto/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_daily AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_minute AS
-                SELECT * FROM read_parquet('{d}/kline_etf_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_minute AS
-                SELECT * FROM read_parquet('{d}/kline_minute/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor AS
-                SELECT * FROM read_parquet('{d}/adj_factor/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW adj_factor_etf AS
-                SELECT * FROM read_parquet('{d}/adj_factor_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments AS
-                SELECT * FROM read_parquet('{d}/instruments/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_index AS
-                SELECT * FROM read_parquet('{d}/instruments_index/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_etf AS
-                SELECT * FROM read_parquet('{d}/instruments_etf/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_ext AS
-                SELECT * FROM read_parquet('{d}/instruments_ext/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_ext AS
-                SELECT * FROM read_parquet('{d}/kline_ext/**/*.parquet', union_by_name=true)""",
-            # 财务数据视图
-            f"""CREATE OR REPLACE VIEW financials_metrics AS
-                SELECT * FROM read_parquet('{d}/financials/metrics/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_income AS
-                SELECT * FROM read_parquet('{d}/financials/income/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_balance_sheet AS
-                SELECT * FROM read_parquet('{d}/financials/balance_sheet/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_cash_flow AS
-                SELECT * FROM read_parquet('{d}/financials/cash_flow/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW financials_shares AS
-                SELECT * FROM read_parquet('{d}/financials/shares/*.parquet', union_by_name=true)""",
-            # 五档盘口 sealed 真假涨停(独立旁路存储,不进 enriched)
-            f"""CREATE OR REPLACE VIEW depth5 AS
-                SELECT * FROM read_parquet('{d}/depth5/**/*.parquet', union_by_name=true)""",
-        ]
-        for sql in statements:
+        has_files = any(self.data_dir.glob(glob_rel))
+        if has_files:
+            sql = (
+                f"CREATE OR REPLACE VIEW {name} AS "
+                f"SELECT * FROM read_parquet('{d}/{glob_rel}', union_by_name=true)"
+            )
+        else:
+            cols_sql = ", ".join(f'CAST(NULL AS {dtype}) AS "{col}"' for col, dtype in schema)
+            sql = f"CREATE OR REPLACE VIEW {name} AS SELECT {cols_sql} WHERE FALSE"
+        self.db.execute(sql)
+
+    def _register_views(self) -> None:
+        """把 Parquet 目录挂载为 DuckDB 视图(§7.3)，空目录挂载空表视图。"""
+        for name, (glob_rel, schema) in _VIEW_SPECS.items():
             try:
-                self.db.execute(sql)
+                self.create_parquet_view(name, glob_rel, schema)
             except Exception as e:  # noqa: BLE001
-                # 空数据目录(首次启动)或权限问题时 DuckDB 会抛 IOException;
-                # 跨版本/平台也可能抛 CatalogException 等。空目录缺视图不影响启动
-                # (后续同步写入数据后会重新刷新视图),这里一律降级为 debug 日志。
-                logger.debug("view registration skipped (no parquet yet): %s", sql[:60])
+                logger.warning("register view %s failed: %s", name, e)
         self._register_unified_views()
 
     def _has_parquet(self, subdir: str) -> bool:
@@ -342,6 +343,40 @@ class DataStore:
                 self.db.execute(f"CREATE OR REPLACE VIEW {name} AS " + " UNION ALL BY NAME ".join(parts))
             except Exception as e:  # noqa: BLE001
                 logger.debug("unified view %s skipped: %s", name, e)
+
+
+def _enriched_warmup_worker(data_dir_str: str, out_dir_str: str) -> None:
+    """独立子进程入口：计算 enriched 最新截面与 live_agg 并写入 IPC 小文件后立即退出。
+
+    全量历史指标计算的临时 Arrow 内存只存在于子进程地址空间，子进程退出由内核整体回收，
+    不占用后台常驻服务进程的物理内存或 malloc 堆。
+    """
+    out_dir = Path(out_dir_str)
+    store = DataStore(Path(data_dir_str))
+    repo = KlineRepository(store)
+    try:
+        repo._refresh_enriched_inline()
+        latest = repo._enriched_cache_date
+        df_today = repo._enriched_cache
+        has_cache = df_today is not None and not df_today.is_empty()
+        if has_cache:
+            df_today.write_ipc(out_dir / "today.ipc")
+        la = repo._live_agg_cache
+        has_la = la is not None and not la.is_empty()
+        if has_la:
+            la.write_ipc(out_dir / "live_agg.ipc")
+        meta = {
+            "has_cache": bool(has_cache),
+            "cache_date": latest.isoformat() if latest is not None else None,
+            "has_la": bool(has_la),
+            "la_date": repo._live_agg_cache_date.isoformat() if repo._live_agg_cache_date is not None else None,
+        }
+        (out_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    finally:
+        try:
+            store.db.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class KlineRepository:
@@ -589,6 +624,13 @@ class KlineRepository:
 
         logger.info("cache refresh done (%.2fs)", time.perf_counter() - started)
 
+    def refresh_instruments_cache(self) -> None:
+        """仅刷新维表相关轻量内存缓存，不触发数百万行 enriched 历史重算。"""
+        self._refresh_instruments()
+        self._refresh_index_instruments()
+        self._refresh_etf_instruments()
+        self._name_map_cache = None
+
     def _start_enriched_warmup(self) -> None:
         """启动后台 daemon 线程预热 enriched 缓存 (compute_indicators)。
 
@@ -672,6 +714,76 @@ class KlineRepository:
         self._index_enriched_cache_date = None
 
     def _refresh_enriched(self) -> None:
+        """刷新内存缓存：默认低内存模式下在独立子进程完成全量指标预热并只取回小表。"""
+        if bool(getattr(settings, "enriched_history_memory_cache", False)):
+            self._refresh_enriched_inline()
+            return
+        try:
+            self._refresh_enriched_isolated()
+        except EnrichedGenerationUnavailableError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.warning("隔离预热子进程失败，回退进程内低内存预热: %s", e)
+            self._refresh_enriched_inline()
+
+    def _refresh_enriched_isolated(self) -> None:
+        """子进程预热 + IPC 回传最新截面与 live_agg（约十余 MB），父进程从不接触百万行全量表。"""
+        import multiprocessing as mp
+        import shutil
+        import tempfile
+
+        refresh_generation = self.get_matrix_data_generation("stock")
+        latest = self._latest_enriched_date_duckdb()
+        if not latest:
+            self.clear_cache()
+            logger.info("enriched refresh skipped: no latest date")
+            return
+
+        tmpdir = Path(tempfile.mkdtemp(prefix="kq_enr_warmup_"))
+        try:
+            ctx = mp.get_context("spawn")
+            proc = ctx.Process(
+                target=_enriched_warmup_worker,
+                args=(str(self.store.data_dir), str(tmpdir)),
+                daemon=False,
+            )
+            proc.start()
+            proc.join(timeout=240.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10.0)
+                raise TimeoutError("enriched 隔离预热子进程超时(240s)已终止")
+            if proc.exitcode != 0:
+                raise RuntimeError(f"enriched 隔离预热子进程退出码 {proc.exitcode}")
+            if self.get_matrix_data_generation("stock") != refresh_generation:
+                raise EnrichedGenerationUnavailableError(
+                    "enriched data changed during isolated warmup"
+                )
+
+            meta = json.loads((tmpdir / "meta.json").read_text(encoding="utf-8"))
+            df_today = pl.read_ipc(tmpdir / "today.ipc") if meta["has_cache"] else None
+            la = pl.read_ipc(tmpdir / "live_agg.ipc") if meta["has_la"] else None
+            cache_date = date.fromisoformat(meta["cache_date"]) if meta["cache_date"] else None
+            la_date = date.fromisoformat(meta["la_date"]) if meta["la_date"] else None
+
+            with self._lock:
+                self._enriched_cache = df_today
+                self._enriched_cache_date = cache_date
+                self._live_agg_cache = la
+                self._live_agg_cache_date = la_date
+                self._live_agg_check_date = cn_today()
+                self._enriched_history_cache = None
+                self._enriched_history_start = None
+                self._enriched_history_generation = refresh_generation
+            logger.info(
+                "低内存隔离预热完成: 最新截面 %s rows (date=%s), live_agg %s rows",
+                len(df_today) if df_today is not None else 0, cache_date,
+                len(la) if la is not None else 0,
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _refresh_enriched_inline(self) -> None:
         """从 parquet 加载 enriched 最新日到内存 + 构建聚合表。
 
         enriched parquet 仅存 14 列基础数据。启动时读入历史数据并即时计算完整指标，
@@ -723,7 +835,7 @@ class KlineRepository:
                              if c in df_latest.columns]
                 lf = (
                     scan_enriched_parquet(self._enriched_glob)
-                    .filter(pl.col("date") >= start_full)
+                    .filter((pl.col("date") >= start_full) & cn_a_share_expr("symbol"))
                     .sort(["symbol", "date"])
                 )
 
@@ -776,11 +888,18 @@ class KlineRepository:
                         raise EnrichedGenerationUnavailableError(
                             "enriched data changed while refreshing its history cache"
                         )
-                    self._enriched_history_cache = df_full
-                    self._enriched_history_start = df_full["date"].min()
-                    self._enriched_history_generation = refresh_generation
-                    logger.info("enriched 历史缓存: %d rows, %s ~ %s",
-                                len(df_full), self._enriched_history_start, latest)
+                    keep_hist = bool(getattr(settings, "enriched_history_memory_cache", False))
+                    if keep_hist:
+                        self._enriched_history_cache = df_full.rechunk()
+                        self._enriched_history_start = df_full["date"].min()
+                        self._enriched_history_generation = refresh_generation
+                        logger.info("enriched 历史缓存: %d rows, %s ~ %s",
+                                    len(df_full), self._enriched_history_start, latest)
+                    else:
+                        self._enriched_history_cache = None
+                        self._enriched_history_start = None
+                        self._enriched_history_generation = refresh_generation
+                        logger.info("低内存模式: 不常驻全量历史指标缓存（区间/选股历史查询按需从磁盘计算）")
 
                     # 只取最新一天作为 enriched_cache
                     df_today = df_full.filter(pl.col("date") == latest)
@@ -797,13 +916,15 @@ class KlineRepository:
                             latest, df_today, df_full,
                         )
                         if len(repaired_today) > len(df_today):
-                            df_full = pl.concat(
-                                [df_full.filter(pl.col("date") != latest), repaired_today],
-                                how="diagonal_relaxed",
-                            ).sort(["symbol", "date"])
-                            self._enriched_history_cache = df_full
+                            if keep_hist:
+                                df_full = pl.concat(
+                                    [df_full.filter(pl.col("date") != latest), repaired_today],
+                                    how="diagonal_relaxed",
+                                ).sort(["symbol", "date"])
+                                self._enriched_history_cache = df_full.rechunk()
                             self._enriched_cache = repaired_today
                             df_today = repaired_today
+                        df_full = None  # 释放临时全量指标表引用，避免后台常驻其内存页
                         logger.info("enriched 缓存已计算: %d 只, 日期 %s (即时计算)", len(df_today), latest)
                         logger.info("enriched refresh done (%.2fs)", time.perf_counter() - started)
                         return
@@ -1350,12 +1471,9 @@ class KlineRepository:
         symbols: list[str] | None = None,
         columns: list[str] | None = None,
     ) -> pl.DataFrame | None:
-        """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
+        """从预计算 enriched 历史缓存返回完整区间；低内存模式或缓存不覆盖返回 None（调用方走磁盘回退）。"""
         if self._enriched_history_cache is None:
-            if self._enriched_warming:
-                # 后台预热中: 返回 None (缓存不覆盖), 调用方各自走慢路径;
-                # 否则请求线程会与预热线程并发重复 300 天全量重算
-                # (同 get_enriched_latest 的守卫语义)。
+            if self._enriched_warming or not bool(getattr(settings, "enriched_history_memory_cache", False)):
                 return None
             self._refresh_enriched()
         cache = self._enriched_history_cache
@@ -1467,6 +1585,9 @@ class KlineRepository:
         """
         if asset_type == "stock":
             df = self.get_instruments()
+            if market == "cn":
+                # A 股接口不能混入 instruments.parquet 中的 crypto 行或其他非股票号段
+                return df.filter(cn_a_share_expr("symbol")) if not df.is_empty() else df
             if market in ("hk", "us", "crypto") and not df.is_empty() and "market" in df.columns:
                 return df.filter(pl.col("market") == market)
             return df
@@ -2199,64 +2320,33 @@ class KlineRepository:
         self._refresh_etf_instruments()
 
     def refresh_index_views(self) -> None:
-        """刷新指数相关 DuckDB 视图。"""
-        d = self.store.data_dir.as_posix()
-        statements = [
-            f"""CREATE OR REPLACE VIEW kline_index_daily AS
-                SELECT * FROM read_parquet('{d}/kline_index_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_index_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_index_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_daily AS
-                SELECT * FROM read_parquet('{d}/kline_etf_daily/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW kline_etf_enriched AS
-                SELECT * FROM read_parquet('{d}/kline_etf_enriched/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_index AS
-                SELECT * FROM read_parquet('{d}/instruments_index/**/*.parquet', union_by_name=true)""",
-            f"""CREATE OR REPLACE VIEW instruments_etf AS
-                SELECT * FROM read_parquet('{d}/instruments_etf/**/*.parquet', union_by_name=true)""",
-        ]
-        for sql in statements:
-            try:
-                with self._lock:
-                    self.db.execute(sql)
-            except Exception as e:  # noqa: BLE001
-                logger.debug("index/etf view refresh skipped: %s", e)
+        """刷新指数/ETF 相关 DuckDB 视图（空目录挂空视图）。"""
+        names = (
+            "kline_index_daily", "kline_index_enriched",
+            "kline_etf_daily", "kline_etf_enriched",
+            "instruments_index", "instruments_etf",
+        )
         with self._lock:
+            for name in names:
+                glob_rel, schema = _VIEW_SPECS[name]
+                try:
+                    self.store.create_parquet_view(name, glob_rel, schema)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("index/etf view refresh skipped: %s", e)
             self.store._register_unified_views()
 
     def rebuild_views(self) -> None:
-        """重建全部 13 张 parquet 视图并重挂 unified 视图 —— 唯一权威实现。
+        """重建全部 parquet 视图并重挂 unified 视图 —— 唯一权威实现。
 
-        原先 daily_pipeline._refresh_views(盘后管道) 与 /api/data/clear(清库) 各自
-        内联了同一份视图重建 SQL, 清库那份还漏了几张视图导致漂移。此处收敛为单一入口:
-        覆盖全部 13 张视图 (二者的超集), 空目录 (清库后) 也能安全重挂。
+        与启动注册共用同一份 _VIEW_SPECS，覆盖全部市场（含港美股/crypto）且空目录
+        挂空视图，避免清库/空目录后视图缺失或新旧漂移。
         """
-        d = self.store.data_dir.as_posix()
-        views = {
-            "kline_daily": f"{d}/kline_daily/**/*.parquet",
-            "kline_enriched": f"{d}/kline_daily_enriched/**/*.parquet",
-            "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-            "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-            "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-            "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-            "kline_etf_minute": f"{d}/kline_etf_minute/**/*.parquet",
-            "kline_minute": f"{d}/kline_minute/**/*.parquet",
-            "adj_factor": f"{d}/adj_factor/**/*.parquet",
-            "adj_factor_etf": f"{d}/adj_factor_etf/**/*.parquet",
-            "instruments": f"{d}/instruments/**/*.parquet",
-            "instruments_index": f"{d}/instruments_index/**/*.parquet",
-            "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
-        }
-        for name, path in views.items():
-            try:
-                with self._lock:
-                    self.db.execute(
-                        f"CREATE OR REPLACE VIEW {name} AS "
-                        f"SELECT * FROM read_parquet('{path}', union_by_name=true)"
-                    )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("rebuild view %s failed: %s", name, e)
         with self._lock:
+            for name, (glob_rel, schema) in _VIEW_SPECS.items():
+                try:
+                    self.store.create_parquet_view(name, glob_rel, schema)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("rebuild view %s failed: %s", name, e)
             self.store._register_unified_views()
 
     @staticmethod

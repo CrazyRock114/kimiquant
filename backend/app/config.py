@@ -109,7 +109,10 @@ class Settings(BaseSettings):
     backtest_range_guard: bool = False
     backtest_matrix_disk_cache_enabled: bool = True
     backtest_matrix_cache_max_mb: int = 512
-    backtest_matrix_cache_prewarm: bool = True
+    backtest_matrix_cache_prewarm: bool = False
+    # 默认 False（低内存常驻）：仅常驻最新截面 enriched 与 live_agg 递推状态（百 MB 级），
+    # 不把 300 天 × 全指标列（百万行 GB 级）常驻内存；区间/历史查询未命中走各调用方磁盘计算路径。
+    enriched_history_memory_cache: bool = False
     backtest_matrix_cache_prewarm_years: int = 5
 
     # Auth — 首次启动时预置访问密码(明文, 仅用于初始化, 详见 services/auth.bootstrap_from_env)
