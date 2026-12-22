@@ -1,7 +1,7 @@
 """A 股免费 HTTP 数据源：腾讯日K/实时快照 + 东方财富分红送配除权因子。
 
 数据契约（对齐 CONTRIBUTING.md §3）：
-  - volume 单位「手」；amount 单位「元」（腾讯 newfqkline b[8] 为万元，乘 10000 换算）。
+  - volume 统一为「手」（科创板 688/689 原始接口返回股，按 VWAP∈[low,high] 不变量自动归一 /100）；amount 单位「元」（b[8] 万元×10000）。
   - change_pct / amplitude / turnover_rate(实时入口) 为小数制（0.0366 = 3.66%）。
   - 日K close 等为不复权原始价；除权因子 ex_factor = pre / post（单次事件比值，非累积）。
   - 15:00（北京时间）收盘前 get_daily 不返回当日 bar，防止盘中半日快照污染日K历史。
@@ -103,6 +103,29 @@ def compute_adj_factors_from_bars(events: list[dict], bars_df: pl.DataFrame) -> 
         pl.col("ex_date").alias("trade_date"),
         (pl.col("_pre_close") / pl.col("_post")).alias("ex_factor"),
     ).unique(subset=["symbol", "trade_date"], keep="last").sort(["symbol", "trade_date"])
+
+
+def _vol_to_lots(volume: float, amount: float | None, low: float, high: float, symbol: str = "") -> float:
+    """把腾讯成交量归一化为「手」。
+
+    腾讯 newfqkline / qt.gtimg.cn 对科创板(688/689)返回的成交量单位是「股」，其余主板/创业板/北交所是「手」。
+    不靠硬编码板块猜测唯一依据，而是用物理不变量 VWAP = 成交额/成交股数 必须落在当日 [low, high] 区间内：
+    比较 volume 视作股 vs 视作手的两个 VWAP，唯一落区间者胜；成交额缺失等无法判别时才用板块规则兜底。
+    """
+    if volume <= 0:
+        return volume
+    is_star = symbol.upper().startswith(("688", "689"))
+    if amount is None or amount <= 0 or low <= 0 or high <= 0:
+        return volume / 100.0 if is_star else volume
+    vwap_shares = amount / volume
+    vwap_lots = amount / (volume * 100.0)
+    ok_shares = (low * 0.95 <= vwap_shares <= high * 1.05)
+    ok_lots = (low * 0.95 <= vwap_lots <= high * 1.05)
+    if ok_lots and not ok_shares:
+        return volume
+    if ok_shares and not ok_lots:
+        return volume / 100.0
+    return volume / 100.0 if is_star else volume
 
 
 class CnHttpConfig:
@@ -273,7 +296,8 @@ class CnHttpProvider:
                 rows.append({
                     "symbol": symbol, "date": d,
                     "open": o, "high": h, "low": lo, "close": c,
-                    "volume": vol, "amount": amt,
+                    "volume": _vol_to_lots(vol, amt, lo, h, symbol),  # 统一手
+                    "amount": amt,
                 })
             if not bars or oldest is None or oldest <= start_date or len(bars) < KLINE_PAGE:
                 break
@@ -389,6 +413,7 @@ class CnHttpProvider:
             open_p = _f(parts[5], price)
             change = price - prev
             tr_raw = _f(parts[38], default=-1.0) if len(parts) > 38 else -1.0
+            vol_lots = _vol_to_lots(_f(parts[6]), _quote_amount_yuan(parts), low, high, symbol)
             rec = {
                 "symbol": symbol,
                 "name": parts[1].strip(),
@@ -397,7 +422,7 @@ class CnHttpProvider:
                 "open": open_p,
                 "high": high,
                 "low": low,
-                "volume": _f(parts[6]),               # 手
+                "volume": vol_lots,                   # 统一手（科创板原始为股）
                 "amount": _quote_amount_yuan(parts),  # 元
                 "change_amount": change,
                 "change_pct": (change / prev) if prev > 0 else 0.0,

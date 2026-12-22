@@ -124,7 +124,7 @@ class MyConfig:
   - ⚠️ 协议为社区逆向实现(无官方规范), 合规与稳定性风险自负; 选为实时源可解锁实时行情开关
 
 - **`backend/app/plugins/cnhttp/`** — Python 插件(runtime: python), A股免费 HTTPS 综合源(腾讯行情 + 东财除权)
-  - `provider.py` — 日K走腾讯 `newfqkline/get` 不复权原始价(volume=手, amount=万元×10000=元, 游标翻页, 15:00 收盘前不返回当日未完成 bar);
+  - `provider.py` — 日K走腾讯 `newfqkline/get` 不复权原始价(volume 统一手——科创板原始为股按 VWAP 区间不变量归一, amount=万元×10000=元, 游标翻页, 15:00 收盘前不返回当日未完成 bar);
     实时快照走腾讯 `qt.gtimg.cn` 批量接口(沪深京 A 股 + 核心指数, 精确成交额与毫秒时间戳, 含 `probe_realtime` 快速探针);
     标的维表经腾讯批量快照取精确总/流通股本与交易所涨跌停价, 剔除历史退市股(涨跌停价为 -1 的历史缓存报价);
     除权因子走东财数据中心 `RPT_SHAREBONUS_DET`(仅实施分配的现金分红/送股/转增, 不含配股), 由 `compute_adj_factors_from_bars`

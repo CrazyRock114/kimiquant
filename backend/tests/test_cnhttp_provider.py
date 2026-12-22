@@ -296,3 +296,40 @@ def test_compute_adj_factors_from_bars_strict_pre_date():
     assert out.height == 1
     assert out["trade_date"][0] == date(2026, 7, 16)
     assert math.isclose(out["ex_factor"][0], 9.31 / (9.31 - 0.42), rel_tol=1e-12)
+
+
+def test_vol_to_lots_star_market_shares_vs_mainboard_lots():
+    from app.plugins.cnhttp.provider import _vol_to_lots
+
+    # 主板 600000 已是手：VWAP(手)=10.51 在 [10.38, 10.60] 内，保持不变
+    assert _vol_to_lots(464184.0, 487937800.0, 10.38, 10.60, "600000.SH") == 464184.0
+    # 科创板 688130 是股：若误当手 VWAP=0.039 远低于最低价 3.74 → 必须除以 100 归一为手
+    v = _vol_to_lots(22546389.0, 87479789.0, 3.74, 4.95, "688130.SH")
+    assert abs(v - 225463.89) < 1e-6
+    # 归一后 VWAP 落在当日区间且换手率（volume手*10000/流通股）<100%（A股 T+1 数学上界）
+    assert 3.74 <= 87479789.0 / (v * 100) <= 4.95
+    assert v * 10000 / 60285094.0 < 100
+    # 无成交额时按板块规则兜底
+    assert _vol_to_lots(10000.0, None, 10.0, 11.0, "688130.SH") == 100.0
+    assert _vol_to_lots(10000.0, None, 10.0, 11.0, "600000.SH") == 10000.0
+
+
+def test_get_daily_and_realtime_normalize_star_volume(provider, monkeypatch):
+    payload = {
+        "data": {
+            "sh688130": {
+                "day": [["2026-12-22", "4.10", "4.28", "4.95", "3.74", "22546389.0", {}, "1.0", "8747.98"]]
+            }
+        }
+    }
+    monkeypatch.setattr("app.plugins.cnhttp.provider.cn_today", lambda: date(2026, 12, 23))
+    monkeypatch.setattr("app.plugins.cnhttp.provider.cn_now", lambda: datetime(2026, 12, 23, 16, 0, tzinfo=CN_TZ))
+    monkeypatch.setattr(provider, "_get_json", lambda *a, **k: payload)
+    df = provider.get_daily(["688130.SH"], datetime(2026, 12, 22), datetime(2026, 12, 22))
+    assert df.height == 1
+    assert abs(df["volume"][0] - 225463.89) < 0.01
+
+    # 实时快照同样归一手
+    qline = _tx_quote_line("sh688130", price="4.28", prev="4.0", open_p="4.10", vol="22546389", high="4.95", low="3.74", amount_yuan="87479789")
+    recs = provider._parse_quotes_text(qline)
+    assert len(recs) == 1 and abs(recs[0]["volume"] - 225463.89) < 0.01
