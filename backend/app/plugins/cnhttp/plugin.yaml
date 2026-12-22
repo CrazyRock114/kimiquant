@@ -1,0 +1,9 @@
+name: cnhttp
+display_name: "A股免费 HTTP 源（腾讯行情 + 东财除权）"
+runtime: python
+entry: app.plugins.cnhttp.provider:CnHttpProvider
+check: app.plugins.cnhttp.bridge:availability
+datasets: [daily, realtime, adj_factor]
+selectable: true
+description: "A股免费 HTTPS 行情源：日K与实时快照走腾讯财经（沪深京A股，含精确股本与涨跌停价维表），除权因子走东方财富数据中心（精确现金分红/送股/转增计算 pre/post）。不依赖 TCP 7709，无 Key。15:00 收盘前不写当日未完成日K。"
+install_hint: "无额外依赖（使用项目内置 httpx）"

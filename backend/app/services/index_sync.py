@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
+from app.market_time import cn_now
 from app.services import kline_sync, preferences
 from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
@@ -224,20 +225,24 @@ def sync_and_persist_index_daily(
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now().replace(tzinfo=None)
     start_time = start_date or (end_time - timedelta(days=365))
 
     total_rows = 0
     chunks = chunked(symbols, batch_size)
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
-        raw = kline_sync.sync_daily_batch(
-            chunk,
-            count=count,
-            batch_size=None,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        custom_raw = kline_sync.fetch_custom_daily(chunk, start_time, end_time, asset_type="index")
+        if custom_raw is not None:
+            raw = custom_raw
+        else:
+            raw = kline_sync.sync_daily_batch(
+                chunk,
+                count=count,
+                batch_size=None,
+                start_time=start_time,
+                end_time=end_time,
+            )
         if raw.is_empty():
             continue
 
@@ -316,7 +321,7 @@ def sync_and_persist_etf_daily(
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
-    end_time = end_date or datetime.now()
+    end_time = end_date or cn_now().replace(tzinfo=None)
     start_time = start_date or (end_time - timedelta(days=365))
 
     total_rows = 0
@@ -324,13 +329,17 @@ def sync_and_persist_etf_daily(
     factors = _load_etf_factors(repo)
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
-        raw = kline_sync.sync_daily_batch(
-            chunk,
-            count=count,
-            batch_size=None,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        custom_raw = kline_sync.fetch_custom_daily(chunk, start_time, end_time, asset_type="etf")
+        if custom_raw is not None:
+            raw = custom_raw
+        else:
+            raw = kline_sync.sync_daily_batch(
+                chunk,
+                count=count,
+                batch_size=None,
+                start_time=start_time,
+                end_time=end_time,
+            )
         if raw.is_empty():
             continue
 

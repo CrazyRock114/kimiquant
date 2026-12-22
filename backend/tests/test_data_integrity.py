@@ -432,7 +432,7 @@ def test_pipeline_self_heals_snapshot_day(tmp_path, monkeypatch):
             "start": start_date.date() if hasattr(start_date, "date") else start_date,
             "end": end_date.date() if hasattr(end_date, "date") else end_date,
         })
-        return 0
+        return max(len(universe), 1)
 
     monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", _fake_batch)
     # run_pipeline() 不传 data_dir 时读 settings.data_dir — 同步指到 tmp

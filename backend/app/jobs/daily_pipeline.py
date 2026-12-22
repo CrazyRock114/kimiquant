@@ -22,6 +22,8 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
 from app.indicators.pipeline import run_pipeline, run_pipeline_market
+from app.market_time import cn_now, cn_today
+from app.markets import cn_a_share_expr
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -65,30 +67,49 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     repo 传入时过滤自选兜底里的指数 symbol (指数日K走独立 kline_index_* 存储,
     进股票池会污染 kline_daily/kline_minute)。ETF 刻意保留 (既有行为)。
     """
-    if capset.has(Cap.KLINE_DAILY_BATCH):
+    # get_pool("CN_Equity_A") 是 TickFlow 专属接口：自定义日K源（即使补授了 batch 能力）
+    # 不能借 cap 之名去调 TickFlow 池接口（free 档不支持会反复报错并误走兜底）。
+    if capset.has(Cap.KLINE_DAILY_BATCH) and _prefs.get_daily_data_provider() == "tickflow":
         try:
             all_a = get_pool("CN_Equity_A", refresh=True)
             if all_a:
-                return sorted(all_a)
+                return sorted(s for s in all_a if _is_cn_market_symbol(s))
         except Exception as e:
             logger.warning("CN_Equity_A pool unavailable, fallback: %s", e)
 
-    # Free 用户兜底: instruments parquet + watchlist + demo
-    base: set[str] = set(DEMO_SYMBOLS)
-    base.update(get_pool("watchlist"))
-    d = Path(settings.data_dir)
-    inst_path = d / "instruments" / "instruments.parquet"
-    if inst_path.exists():
+    # 兜底: 维表 A 股 + 自选/演示池里的沪深京标的 + crypto/港美股一律剔除
+    base: set[str] = {s for s in DEMO_SYMBOLS if _is_cn_market_symbol(s)}
+    base.update(s for s in get_pool("watchlist") if _is_cn_market_symbol(s))
+    got_cache_inst = False
+    if repo is not None:
         try:
-            inst = pl.read_parquet(inst_path, columns=["symbol"])
-            base.update(inst["symbol"].to_list())
+            inst_df = repo.get_instruments_asset("stock", "cn")
+            if not inst_df.is_empty() and "symbol" in inst_df.columns:
+                base.update(inst_df["symbol"].to_list())
+                got_cache_inst = True
         except Exception as e:
-            logger.warning("instruments supplement failed: %s", e)
+            logger.warning("instruments cache supplement failed: %s", e)
+    if not got_cache_inst:
+        d = Path(settings.data_dir)
+        inst_path = d / "instruments" / "instruments.parquet"
+        if inst_path.exists():
+            try:
+                inst = pl.read_parquet(inst_path)
+                inst = inst.filter(cn_a_share_expr("symbol"))
+                base.update(inst["symbol"].to_list())
+            except Exception as e:
+                logger.warning("instruments supplement failed: %s", e)
     # 过滤自选兜底里的指数 symbol (指数日K走独立 kline_index_* 存储,
-    # 进股票池会污染 kline_daily/kline_minute)。ETF 刻意保留 (既有行为)。
+    # 进股票池会污染 kline_daily/kline_minute)。自选里的 ETF 维持既有保留行为。
     if repo is not None:
         base -= set(repo.get_index_symbol_set())
+    base = {s for s in base if _is_cn_market_symbol(s)}
     return sorted(base)
+
+
+def _is_cn_market_symbol(symbol: str) -> bool:
+    s = (symbol or "").strip().upper()
+    return s.endswith((".SH", ".SZ", ".BJ"))
 
 
 def run_instruments_sync(repo: KlineRepository) -> dict:
@@ -100,10 +121,10 @@ def run_instruments_sync(repo: KlineRepository) -> dict:
     rows = instrument_sync.sync_instruments(repo.store.data_dir)
     _refresh_instruments_view(repo)
     _invalidate("instruments")
-    # 维表更新后重建 enriched 缓存 (clear + refresh, 与设置页「清理并刷新」同等效果)
-    if rows > 0:
-        repo.clear_cache()
-        repo.refresh_cache()
+    # 维表更新只刷新轻量维表内存缓存：enriched 每日盘后管道与实时轮询各自刷新，
+    # 盘前 09:10 不再为名称/限价字段重算数百万行全历史指标。
+    if rows > 0 and hasattr(repo, "refresh_instruments_cache"):
+        repo.refresh_instruments_cache()
     return {"instruments_rows": rows}
 
 
@@ -135,8 +156,8 @@ def run_market_sync(
             if n:
                 emit("sync_instruments", 5, f"crypto 标的维表同步 {n} 只")
                 _invalidate("instruments")
-                repo.clear_cache()
-                repo.refresh_cache()
+                if hasattr(repo, "refresh_instruments_cache"):
+                    repo.refresh_instruments_cache()
         except Exception as e:
             logger.warning("crypto 维表同步失败: %s", e)
     inst = repo.get_instruments_asset("stock", market)
@@ -147,8 +168,14 @@ def run_market_sync(
     emit("resolve_universe", 10, f"{market} 标的池:{len(universe)} 只")
 
     # Step 1: 日K（港美股: forward 前复权，无除权因子表；crypto: 币安插件原始价，无复权概念）
-    end = _dt.now()
-    start = end - _td(days=count_days)
+    # crypto 按 UTC 自然日，显式使用带 UTC 时区的时间戳避免服务器本地时区偏移 8 小时边界
+    if market == "crypto":
+        from datetime import UTC
+        end = _dt.now(UTC)
+        start = end - _td(days=count_days)
+    else:
+        end = _dt.now(cn_now().tzinfo).replace(tzinfo=None)
+        start = end - _td(days=count_days)
     emit("sync_daily", 12, f"获取 {market} 日K [{start.date()} ~ {end.date()}]…")
 
     def _chunk(cur: int, tot: int) -> None:
@@ -179,6 +206,8 @@ def run_market_sync(
         )
     if df.is_empty():
         emit("sync_daily", 45, f"{market} 日K 未获取到数据")
+        if market == "crypto":
+            raise RuntimeError(f"crypto 日K拉取为空（标的池 {len(universe)} 只），币安接口不可用或全部失败")
         return {"universe": len(universe), "daily_rows": 0, "enriched_rows": 0, "skipped": skipped}
     repo.append_daily(df, market=market)
     daily_rows = df.height  # append_daily 无返回值, 行数以写入 df 为准
@@ -189,17 +218,16 @@ def run_market_sync(
     emit("compute_enriched", 60, f"计算 {market} enriched 指标…")
     try:
         enriched_rows = run_pipeline_market(market, repo.store.data_dir)
-    except Exception:
+    except Exception as e:
         logger.exception("%s enriched 计算失败", market)
         skipped.append("enriched")
-        enriched_rows = 0
+        raise RuntimeError(f"{market} enriched 计算失败: {e}") from e
+    if market == "crypto" and enriched_rows <= 0:
+        raise RuntimeError(f"crypto enriched 写入 0 行，本次同步标记失败")
     emit("compute_enriched", 90, f"{market} enriched 完成,{enriched_rows} 行")
 
     # 刷新 DuckDB 视图（新 parquet 已写入）
-    try:
-        repo.store._register_views()
-    except Exception as e:
-        logger.warning("refresh views failed: %s", e)
+    repo.rebuild_views()
     emit("done", 100, f"{market} 管道完成")
     return {"universe": len(universe), "daily_rows": daily_rows,
             "enriched_rows": enriched_rows, "skipped": skipped}
@@ -246,9 +274,15 @@ def run_now(
     from datetime import datetime as _dt
     from datetime import timedelta as _td
     latest_daily = repo.latest_daily_date()
-    today = _date.today()
+    today = cn_today()
     today_exists = latest_daily and latest_daily >= today
     new_daily_days = 0
+    written_daily_rows = 0
+    daily_fetch_attempted = False
+    daily_dir_before = repo.store.data_dir / "kline_daily"
+    dates_before_sync = (
+        {p.name for p in daily_dir_before.glob("date=*")} if daily_dir_before.exists() else set()
+    )
 
     # 完整性自愈: 检测最近交易日的盘中快照/缺口 (盘中停机后次日开实时会留下
     # 中午快照, 而下方"今天已有数据→只刷今天"分支会让它永久留存)。
@@ -294,16 +328,14 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
+        written_daily_rows = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
         )
-        gap_days = (today - start_date).days
-        new_daily_days = gap_days
-        emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
-        logger.info("sync_daily: [%s ~ %s] done, %d days", start_date, today, gap_days)
+        daily_fetch_attempted = True
+        emit("sync_daily", 45, f"日K 修正拉取返回 {written_daily_rows} 行")
     elif (
         today_exists
         and stale_day is None
@@ -316,10 +348,14 @@ def run_now(
         # free/none 档无 quote.pool 能力,即便今天已有数据(如从 expert 降级),
         # 也降级到下方 batch 路径刷新,避免调用无权限的实时行情接口。
         emit("sync_daily", 12, f"获取日K [{today} ~ {today}] 实时行情…")
-        written_daily = kline_sync.sync_daily_by_quotes(repo)
-        new_daily_days = 1
-        emit("sync_daily", 45, f"日K 完成,{written_daily} 只标的")
-        logger.info("sync_daily: [%s ~ %s] live quotes, %d symbols", today, today, written_daily)
+        written_daily_rows = kline_sync.sync_daily_by_quotes(repo)
+        daily_fetch_attempted = True
+        new_daily_days = 1 if written_daily_rows > 0 else 0
+        if written_daily_rows == 0:
+            emit("sync_daily", 45, "日K 同步失败: 实时行情写入 0 行")
+        else:
+            emit("sync_daily", 45, f"日K 完成,{written_daily_rows} 只标的")
+        logger.info("sync_daily: [%s ~ %s] live quotes, %d symbols", today, today, written_daily_rows)
     elif latest_daily or stale_day:
         # 有历史 → batch 补齐缺口。
         # 也覆盖"今天已有数据但无实时行情权限(free/none)"的降级场景:
@@ -335,16 +371,15 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
+        written_daily_rows = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
         )
-        gap_days = (today - start_date).days
-        new_daily_days = gap_days
-        emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
-        logger.info("sync_daily: [%s ~ %s] done, %d days", start_date, today, gap_days)
+        daily_fetch_attempted = True
+        emit("sync_daily", 45, f"日K 拉取返回 {written_daily_rows} 行")
+        logger.info("sync_daily: [%s ~ %s] rows=%d", start_date, today, written_daily_rows)
     else:
         # 首次：无任何数据 → batch 拉 1 年
         start_date = today - _td(days=365)
@@ -355,15 +390,32 @@ def run_now(
         def _daily_chunk_progress(cur: int, tot: int) -> None:
             emit("sync_daily", 12 + int(33 * cur / tot),
                  f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
-        written_daily = kline_sync.sync_and_persist_daily_batch(
+        written_daily_rows = kline_sync.sync_and_persist_daily_batch(
             universe, repo, capset,
             start_date=_dt.combine(start_date, _dt.min.time()),
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
         )
-        new_daily_days = 365
-        emit("sync_daily", 45, "日K 完成")
-        logger.info("sync_daily: [%s ~ %s] done", start_date, today)
+        daily_fetch_attempted = True
+        emit("sync_daily", 45, f"首次日K拉取返回 {written_daily_rows} 行")
+        logger.info("sync_daily: [%s ~ %s] rows=%d", start_date, today, written_daily_rows)
+
+    if daily_fetch_attempted:
+        # 真实落盘口径统计新增日分区，杜绝「写入 0 行却报覆盖 N 天」
+        daily_dir_after = repo.store.data_dir / "kline_daily"
+        dates_after = (
+            {p.name for p in daily_dir_after.glob("date=*")} if daily_dir_after.exists() else set()
+        )
+        new_daily_days = len(dates_after - dates_before_sync)
+        daily_problem = _check_daily_sync_result(
+            repo, written_daily_rows, dates_after, dates_before_sync
+        )
+        if daily_problem:
+            logger.error("sync_daily 数据校验失败: %s", daily_problem)
+            stage_errors.append(daily_problem)
+            emit("sync_daily", 45, f"日K 同步异常: {daily_problem}")
+        elif new_daily_days > 0:
+            emit("sync_daily", 45, f"日K 完成,新增 {new_daily_days} 个交易日 (写入 {written_daily_rows} 行)")
     _invalidate("daily")
 
     # 完整性修复时删除股票 enriched 的坏分区: 增量重算只算 enriched 里不存在
@@ -410,7 +462,7 @@ def run_now(
     can_sync_adj = capset.has(Cap.ADJ_FACTOR) or adj_provider != "tickflow"
     if can_sync_adj:
         from datetime import datetime, timedelta
-        adj_end = datetime.now()
+        adj_end = cn_now().replace(tzinfo=None)
         if daily_range_start is not None:
             adj_start = datetime.combine(daily_range_start, datetime.min.time())
         else:
@@ -581,7 +633,7 @@ def run_now(
                     try:
                         emit("sync_index", 88, "同步 ETF 除权因子…")
                         from datetime import datetime, timedelta
-                        adj_end = datetime.now()
+                        adj_end = cn_now().replace(tzinfo=None)
                         adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
                         fallback_start = adj_end - timedelta(days=30)
                         adj_start = fallback_start
@@ -740,6 +792,7 @@ def run_now(
     result = {
         "universe_size": len(universe),
         "daily_days": new_daily_days,
+        "daily_rows_written": written_daily_rows,
         "adj_factor_symbols": len(affected_symbols),
         "enriched_days": written_enriched,
         "index_count": index_count,
@@ -770,32 +823,44 @@ def _refresh_views(repo: KlineRepository) -> None:
     repo.rebuild_views()
 
 
+def _check_daily_sync_result(
+    repo: KlineRepository,
+    written_rows: int,
+    dates_after: set[str],
+    dates_before: set[str],
+) -> str | None:
+    """校验日K同步真实产出：0 写入或新分区标的数断崖式不足都视为失败，绝不假成功。"""
+    if written_rows <= 0:
+        return "日K同步写入 0 行（数据源返回空或全部拉取失败）"
+    new_dates = sorted(dates_after - dates_before)
+    if not new_dates:
+        return None
+    latest_new = new_dates[-1].split("=", 1)[-1]
+    try:
+        with repo._lock:
+            row = repo.db.execute(
+                "SELECT count(*) FROM kline_daily WHERE CAST(date AS VARCHAR) = ?",
+                [latest_new],
+            ).fetchone()
+        cnt = int(row[0]) if row else 0
+    except Exception as e:  # noqa: BLE001
+        return f"新日K分区 {latest_new} 行数查询失败: {e}"
+    # 新分区标的数过少说明只有零星标的写入成功（正常 A 股数千只，节假日不会有新日期）
+    if cnt < 100:
+        return f"新日K分区 {latest_new} 仅 {cnt} 只标的，疑似部分拉取失败"
+    return None
+
+
 def _refresh_single_view(repo: KlineRepository, name: str) -> None:
-    """刷新单个 DuckDB 视图。"""
-    d = repo.store.data_dir.as_posix()
-    paths = {
-        "kline_daily": f"{d}/kline_daily/**/*.parquet",
-        "kline_enriched": f"{d}/kline_daily_enriched/**/*.parquet",
-        "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-        "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-        "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-        "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-        "kline_etf_minute": f"{d}/kline_etf_minute/**/*.parquet",
-        "kline_minute": f"{d}/kline_minute/**/*.parquet",
-        "adj_factor": f"{d}/adj_factor/**/*.parquet",
-        "adj_factor_etf": f"{d}/adj_factor_etf/**/*.parquet",
-        "instruments": f"{d}/instruments/**/*.parquet",
-        "instruments_index": f"{d}/instruments_index/**/*.parquet",
-        "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
-    }
-    path = paths.get(name)
-    if not path:
+    """刷新单个 DuckDB 视图（空目录挂空视图）。"""
+    from app.tickflow.repository import _VIEW_SPECS
+
+    spec = _VIEW_SPECS.get(name)
+    if not spec:
         return
     try:
-        repo.db.execute(
-            f"CREATE OR REPLACE VIEW {name} AS "
-            f"SELECT * FROM read_parquet('{path}', union_by_name=true)"
-        )
+        with repo._lock:
+            repo.store.create_parquet_view(name, spec[0], spec[1])
     except Exception as e:
         logger.warning("refresh view %s failed: %s", name, e)
 
@@ -807,14 +872,7 @@ def _resolve_minute_symbols(capset: CapabilitySet, repo=None) -> list[str]:
 
 def _refresh_instruments_view(repo: KlineRepository) -> None:
     """单独刷新 instruments 视图。"""
-    d = repo.store.data_dir.as_posix()
-    try:
-        repo.db.execute(
-            f"CREATE OR REPLACE VIEW instruments AS "
-            f"SELECT * FROM read_parquet('{d}/instruments/**/*.parquet', union_by_name=true)"
-        )
-    except Exception as e:
-        logger.warning("refresh instruments view failed: %s", e)
+    _refresh_single_view(repo, "instruments")
 
 
 def _push_phase_change_alert(data_dir) -> None:
@@ -881,9 +939,9 @@ def _run_tracked(fn, job_label: str) -> bool:
     except JobCancelledError:
         # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
         logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
-    except Exception:
+    except Exception as e:
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
-        job_store.fail(job_id, f"scheduled {job_label} failed")
+        job_store.fail(job_id, f"scheduled {job_label} failed: {str(e)[:1000]}")
     finally:
         release_run_slot(job_id)
     return succeeded
@@ -1214,6 +1272,20 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         trigger=IntervalTrigger(minutes=60),
         id="reprobe_capabilities",
         misfire_grace_time=600,
+        replace_existing=True,
+    )
+
+    # Crypto 7x24 独立于 A 股盘后管道：每日 UTC 00:20（北京 08:20）增量同步近 10 天日K并重算指标，
+    # 避免 crypto 与 A 股共用单一数据源开关而导致数据停更。拉取失败会标记任务 failed。
+    def _crypto_daily_task(on_progress=None):
+        emit = on_progress or _noop
+        return run_market_sync("crypto", repo, on_progress=emit, count_days=10)
+
+    scheduler.add_job(
+        lambda: _run_tracked(_crypto_daily_task, "crypto_daily_sync"),
+        trigger=CronTrigger(hour=0, minute=20, timezone="UTC"),
+        id="crypto_daily_sync",
+        misfire_grace_time=7200,
         replace_existing=True,
     )
 

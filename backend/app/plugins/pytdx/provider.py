@@ -84,6 +84,21 @@ def _to_naive_cn(dt):
     return dt.astimezone(CN_TZ).replace(tzinfo=None)
 
 
+def _parseable_cn_symbols(symbols) -> list[str]:
+    """前置剔除不属于沪深京代码格式的 symbol，避免 .CRYPTO 等刷满逐股 WARNING。"""
+    out: list[str] = []
+    skipped = 0
+    for s in symbols or []:
+        try:
+            _parse_symbol(str(s))
+            out.append(str(s))
+        except ValueError:
+            skipped += 1
+    if skipped:
+        logger.info("pytdx 忽略非沪深京代码 %d 个", skipped)
+    return out
+
+
 class PytdxConfig:
     # key 是数据集名（provider_has_dataset 据此判断能力）
     datasets: ClassVar[dict] = {"daily": True, "realtime": True, "minute": True, "adj_factor": True}
@@ -108,6 +123,7 @@ class PytdxProvider:
         self._last_request = 0.0
         self._universe: list[tuple[int, str, str]] | None = None  # (tdx_market, code, name)
         self._universe_at = 0.0
+        self.last_failed_symbols: list[str] = []
 
     def close(self) -> None:
         with self._lock:
@@ -125,7 +141,9 @@ class PytdxProvider:
     def _create_client(self, host: str):
         from pytdx.hq import TdxHq_API
 
-        api = TdxHq_API(heartbeat=True, auto_retry=True)
+        # heartbeat=False: 消除后台心跳线程与长连接生命周期泄漏；
+        # auto_retry=False + raise_exception=True: 禁止 pytdx 内部 sleep 重试后吞错返回 None 造成假成功。
+        api = TdxHq_API(heartbeat=False, auto_retry=False, raise_exception=True)
         if not api.connect(host, PORT, time_out=5):
             raise ConnectionError(f"connect {host}:{PORT} failed")
         return api
@@ -175,6 +193,8 @@ class PytdxProvider:
             wait = REQUEST_INTERVAL - (time.monotonic() - self._last_request)
             if wait > 0:
                 time.sleep(wait)
+            # 客户端已配置 auto_retry=False + raise_exception=True：真实网络/协议错误会直接抛异常，
+            # 不会在内部重试后返回 None 假成功。部分接口（如列表空洞页）协议允许返回 None，由调用方判空。
             try:
                 result = fn(self._api)
                 self._last_request = time.monotonic()
@@ -325,21 +345,24 @@ class PytdxProvider:
 
         volume 单位「手」与项目口径一致。单标的失败只跳过该标的。
         """
+        syms = _parseable_cn_symbols(symbols)
+        self.last_failed_symbols = []
         chunk_size = 20
         rows: list[dict] = []
         failed: list[str] = []
-        for i, symbol in enumerate(symbols):
+        for i, symbol in enumerate(syms):
             try:
                 market, code = _parse_symbol(symbol)
                 rows.extend(self._fetch_daily_one(symbol, market, code, start_time, end_time))
             except Exception as e:
                 logger.warning("pytdx 日K %s 拉取失败: %s", symbol, e)
                 failed.append(symbol)
-            if on_chunk_done and ((i + 1) % chunk_size == 0 or i + 1 == len(symbols)):
+            if on_chunk_done and syms and ((i + 1) % chunk_size == 0 or i + 1 == len(syms)):
                 on_chunk_done((i + chunk_size) // chunk_size,
-                              (len(symbols) + chunk_size - 1) // chunk_size)
+                              (len(syms) + chunk_size - 1) // chunk_size)
+        self.last_failed_symbols = list(failed)
         if failed:
-            logger.warning("pytdx 日K部分失败: %d/%d (样例: %s)", len(failed), len(symbols), failed[:10])
+            logger.warning("pytdx 日K部分失败: %d/%d (样例: %s)", len(failed), len(syms), failed[:10])
         if not rows:
             return pl.DataFrame()
         return pl.DataFrame(rows)
@@ -391,8 +414,9 @@ class PytdxProvider:
             raise ValueError(f"pytdx 不支持的分钟周期: {freq!r}（可选: {sorted(_FREQ_TO_CATEGORY)}）")
         start_time = _to_naive_cn(start_time)
         end_time = _to_naive_cn(end_time)
+        syms = _parseable_cn_symbols(symbols)
         rows: list[dict] = []
-        for i, symbol in enumerate(symbols):
+        for i, symbol in enumerate(syms):
             try:
                 market, code = _parse_symbol(symbol)
                 offset = 0
@@ -403,8 +427,11 @@ class PytdxProvider:
                     ) or []
                     if not bars:
                         break
+                    oldest_dt = None
                     for b in bars:
                         dt = datetime(b["year"], b["month"], b["day"], b["hour"], b["minute"])
+                        if oldest_dt is None or dt < oldest_dt:
+                            oldest_dt = dt
                         if start_time and dt < start_time:
                             continue
                         if end_time and dt > end_time:
@@ -415,13 +442,14 @@ class PytdxProvider:
                             "low": float(b["low"]), "close": float(b["close"]),
                             "volume": float(b["vol"]), "amount": float(b["amount"]),
                         })
-                    if len(bars) < BARS_PAGE:
+                    # 当前页最老一根已早于 start_time 即可停止，无需把历史全部分页拉下来
+                    if len(bars) < BARS_PAGE or (start_time and oldest_dt and oldest_dt < start_time):
                         break
                     offset += len(bars)
             except Exception as e:
                 logger.warning("pytdx 分钟K %s 失败: %s", symbol, e)
             if on_chunk_done:
-                on_chunk_done(i + 1, len(symbols))
+                on_chunk_done(i + 1, len(syms))
         if not rows:
             return pl.DataFrame()
         return pl.DataFrame(rows)
@@ -433,30 +461,50 @@ class PytdxProvider:
         除权基准价 post = (pre - 分红/10 + 配股价×配股/10) / (1 + 送转/10 + 配股/10)
         ex_factor = pre / post（pre 为除权日前一交易日收盘价）。
         """
+        from bisect import bisect_left
+
+        syms = _parseable_cn_symbols(symbols)
+        s_date = start_time.date() if isinstance(start_time, datetime) else start_time
+        e_date = end_time.date() if isinstance(end_time, datetime) else end_time
         rows: list[dict] = []
-        for i, symbol in enumerate(symbols):
+        for i, symbol in enumerate(syms):
             try:
                 market, code = _parse_symbol(symbol)
                 xdxr = self._execute(lambda api, m=market, c=code: api.get_xdxr_info(m, c)) or []
-                events = [r for r in xdxr if r.get("category") == 1]
+                events = [
+                    r for r in xdxr
+                    if r.get("category") == 1
+                    and (not s_date or datetime(r["year"], r["month"], r["day"]).date() >= s_date)
+                    and (not e_date or datetime(r["year"], r["month"], r["day"]).date() <= e_date)
+                ]
                 if not events:
                     continue
-                # 需要除权日前收盘价 → 拉日K 建 date→close 映射
-                bars = self._execute(
-                    lambda api, m=market, c=code: api.get_security_bars(9, m, c, 0, BARS_PAGE)
-                ) or []
-                close_by_date = {
-                    datetime(b["year"], b["month"], b["day"]).date(): float(b["close"]) for b in bars
-                }
+                # 需要除权日前收盘价：分页向前翻直到覆盖最早目标事件的前一交易日（突破 800 根限制）
+                close_by_date: dict = {}
+                offset = 0
+                for _ in range(40):
+                    bars = self._execute(
+                        lambda api, m=market, c=code, o=offset: api.get_security_bars(9, m, c, o, BARS_PAGE)
+                    ) or []
+                    for b in bars:
+                        close_by_date[datetime(b["year"], b["month"], b["day"]).date()] = float(b["close"])
+                    trading_days = sorted(close_by_date)
+
+                    def _find_pre(d):
+                        pos = bisect_left(trading_days, d)
+                        return close_by_date[trading_days[pos - 1]] if pos > 0 else None
+
+                    earliest_ev = min(datetime(r["year"], r["month"], r["day"]).date() for r in events)
+                    if not bars or _find_pre(earliest_ev) is not None or len(bars) < BARS_PAGE:
+                        break
+                    offset += len(bars)
                 trading_days = sorted(close_by_date)
                 for r in events:
                     d = datetime(r["year"], r["month"], r["day"]).date()
-                    if start_time and d < (start_time.date() if isinstance(start_time, datetime) else start_time):
-                        continue
-                    if end_time and d > (end_time.date() if isinstance(end_time, datetime) else end_time):
-                        continue
-                    pre = next((close_by_date[t] for t in reversed(trading_days) if t < d), None)
+                    pos = bisect_left(trading_days, d)
+                    pre = close_by_date[trading_days[pos - 1]] if pos > 0 else None
                     if not pre:
+                        logger.warning("pytdx %s 除权日 %s 前收盘价不可得，跳过该事件", symbol, d)
                         continue
                     post = (
                         pre - float(r.get("fenhong") or 0) / 10
@@ -470,7 +518,7 @@ class PytdxProvider:
             except Exception as e:
                 logger.warning("pytdx 除权因子 %s 失败: %s", symbol, e)
             if on_chunk_done:
-                on_chunk_done(i + 1, len(symbols))
+                on_chunk_done(i + 1, len(syms))
         if not rows:
             return pl.DataFrame()
         return pl.DataFrame(rows)

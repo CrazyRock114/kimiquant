@@ -156,6 +156,33 @@ def sync_daily_batch(symbols: list[str],
     return pl.concat(out, how="diagonal_relaxed")
 
 
+def fetch_custom_daily(
+    symbols: list[str],
+    start_time: datetime,
+    end_time: datetime,
+    asset_type: str = "stock",
+) -> pl.DataFrame | None:
+    """当全局日K源为支持 daily 的自定义 provider 时用它拉取；否则返回 None 走 TickFlow。"""
+    provider_name = preferences.get_daily_data_provider()
+    if provider_name == "tickflow":
+        return None
+    from app.data_providers import custom as custom_sources
+
+    if not custom_sources.provider_has_dataset(provider_name, "daily"):
+        return None
+    provider = custom_sources.get_provider(provider_name)
+    df = provider.get_daily(
+        symbols,
+        start_time=start_time,
+        end_time=end_time,
+        asset_type=asset_type,
+    )
+    if df is None or df.is_empty():
+        return pl.DataFrame()
+    df = df.with_columns(pl.col("date").cast(pl.Date, strict=False))
+    return df.filter(pl.col("symbol").is_not_null() & pl.col("date").is_not_null())
+
+
 def sync_and_persist_daily_batch(
     symbols: list[str],
     repo: KlineRepository,
@@ -187,15 +214,25 @@ def sync_and_persist_daily_batch(
                 end_time=end_time,
                 on_chunk_done=on_chunk_done,
             )
+            failed_list = getattr(provider, "last_failed_symbols", None) or []
+            if len(symbols) >= 100 and len(failed_list) / len(symbols) > 0.05:
+                raise RuntimeError(
+                    f"自定义日K源 '{provider_name}' 拉取失败标的占比超 5%: {len(failed_list)}/{len(symbols)}"
+                )
+            if df is None or df.is_empty():
+                logger.warning("custom daily provider '%s' returned empty data for %d symbols", provider_name, len(symbols))
+                return 0
+            df = df.with_columns(pl.col("date").cast(pl.Date, strict=False))
+            df = df.filter(pl.col("symbol").is_not_null() & pl.col("date").is_not_null())
             if df.is_empty():
                 return 0
             repo.append_daily(df)
             try:
-                d = repo.store.data_dir.as_posix()
-                repo.db.execute(
-                    f"""CREATE OR REPLACE VIEW kline_daily AS
-                        SELECT * FROM read_parquet('{d}/kline_daily/**/*.parquet', union_by_name=true)"""
-                )
+                from app.tickflow.repository import _VIEW_SPECS
+
+                glob_rel, schema = _VIEW_SPECS["kline_daily"]
+                with repo._lock:
+                    repo.store.create_parquet_view("kline_daily", glob_rel, schema)
             except Exception as e:  # noqa: BLE001
                 logger.warning("refresh view failed: %s", e)
             return df.height
@@ -345,27 +382,42 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "adj_factor"):
             provider = custom_sources.get_provider(provider_name)
-            new_data = provider.get_adj_factors(
+            raw_adj = provider.get_adj_factors(
                 symbols,
                 start_time=start_time,
                 end_time=end_time,
                 asset_type=asset_type,
                 on_chunk_done=on_chunk_done,
             )
+            new_data = _normalize_adj_factor(raw_adj)
             if new_data.is_empty():
                 return 0, []
-            affected = new_data["symbol"].unique().to_list()
             factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
             out = repo.store.data_dir / factor_dir / "all.parquet"
             out.parent.mkdir(parents=True, exist_ok=True)
             if out.exists():
                 existing = pl.read_parquet(out)
-                before = existing.height
+                # 只有「新增或因子值变化」的标的才算受影响：重叠窗口重复拉到相同因子
+                # 不应反复触发这些个股的全历史 enriched 重算。
+                changed_rows = new_data.select(["symbol", "trade_date", "ex_factor"]).join(
+                    existing.select(["symbol", "trade_date", "ex_factor"]),
+                    on=["symbol", "trade_date", "ex_factor"],
+                    how="anti",
+                )
+                affected = changed_rows["symbol"].unique().to_list()
+                added = new_data.select(["symbol", "trade_date"]).join(
+                    existing.select(["symbol", "trade_date"]),
+                    on=["symbol", "trade_date"],
+                    how="anti",
+                ).height
+                if added == 0 and not affected:
+                    return 0, []
                 merged = pl.concat([existing, new_data]).unique(
                     subset=["symbol", "trade_date"], keep="last",
                 ).sort(["symbol", "trade_date"])
                 _atomic_write_parquet(merged, out)
-                return merged.height - before, affected
+                return added, affected
+            affected = new_data["symbol"].unique().to_list()
             _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
             return new_data.height, affected
         # 自定义源未配置 adj_factor → 回退 TickFlow

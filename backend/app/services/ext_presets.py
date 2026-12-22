@@ -62,7 +62,7 @@ def _concept_preset() -> ExtConfig:
             url=_CONCEPT_DATA_URL,
             method="GET",
             schedule_minutes=1440,
-            enabled=True,
+            enabled=False,
         ),
     )
 
@@ -91,7 +91,7 @@ def _industry_preset() -> ExtConfig:
             url=_INDUSTRY_DATA_URL,
             method="GET",
             schedule_minutes=1440,
-            enabled=True,
+            enabled=False,
         ),
     )
 
@@ -229,21 +229,29 @@ def get_preset(config_id: str) -> ExtConfig | None:
 
 
 async def ensure_builtin_presets(data_dir: Path) -> None:
-    """启动时: 为缺失的预设创建 config.json (含 pull 配置), 但【不拉取数据】。
+    """启动时: 为缺失的预设创建 config.json，默认定时拉取关闭（用户手动获取或自行开启）。
 
-    设计: 数据获取改为用户在概念/行业页手动点「获取数据」触发, 避免启动时
-    网络请求阻塞, 也避免「自动拉取」与「用户自主控制」的预期冲突。
-
-    安全保证:
-      - 已存在则完全跳过 (绝不覆盖用户数据)
-      - 只写 config.json, 失败只记 warning 不阻断启动
+    内置默认 shy313.com 源已实测长期 SSL 证书过期 / 403 / 410：对仍是该默认 URL 且
+    定时开关处于开启状态的存量预设关闭定时开关（不删除配置、不影响用户手动拉取）。
     """
     store = ExtConfigStore(data_dir)
 
     for config in _presets():
         existing = store.get(config.id)
         if existing is not None:
-            # 用户已有此表 (老用户 / 自己重建过) → 一律不动
+            default_url = (config.pull.url if config.pull else "")
+            if (
+                existing.pull is not None
+                and default_url
+                and existing.pull.url == default_url
+                and existing.pull.enabled
+            ):
+                try:
+                    existing.pull.enabled = False
+                    store.upsert(existing)
+                    logger.info("内置扩展表 %s 源端点失效，已关闭默认定时拉取（仍可手动获取）", config.id)
+                except Exception as e:
+                    logger.warning("关闭内置预设定时拉取失败 %s: %s", config.id, e)
             continue
         try:
             store.upsert(config)
