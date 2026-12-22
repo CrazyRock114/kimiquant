@@ -193,7 +193,7 @@ def _count_instruments_symbols(repo) -> int:
     """从 instruments 小表取标的数（~5000行，毫秒级）。"""
     try:
         sym_row = repo.execute_one(
-            "SELECT count(DISTINCT symbol) FROM instruments"
+            "SELECT count(DISTINCT symbol) FROM instruments WHERE coalesce(market, 'cn') = 'cn'"
         )
         if sym_row and sym_row[0]:
             return int(sym_row[0])
@@ -210,7 +210,8 @@ def _safe_aggregate_instruments(repo) -> dict | None:
                       count(DISTINCT symbol) AS symbols,
                       max(as_of) AS latest_as_of,
                       count_if(name IS NOT NULL AND name != '') AS named
-               FROM instruments"""
+               FROM instruments
+               WHERE coalesce(market, 'cn') = 'cn'"""
         )
     except Exception as e:  # noqa: BLE001
         logger.debug("aggregate instruments failed: %s", e)

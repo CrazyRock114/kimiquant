@@ -435,3 +435,64 @@ def test_rps_low_memory_fallback_produces_rows(tmp_path, monkeypatch):
         assert abs(latest_col["银行"] - 0.01) < 1e-5  # 精确等于每日 +1% 涨幅
     finally:
         rps_rotation.invalidate_cache()
+
+
+def test_warmup_worker_produces_limit_and_turnover_columns(tmp_path, monkeypatch):
+    from app.config import settings
+    from app.tickflow.repository import _enriched_warmup_worker
+
+    monkeypatch.setattr(settings, "enriched_history_memory_cache", False)
+    (tmp_path / "instruments").mkdir(exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "name": ["浦发银行", "平安银行"],
+        "market": ["cn", "cn"],
+        "float_shares": [3e10, 2e10],
+        "total_shares": [3e10, 2e10],
+        "limit_up": [11.2, 12.32],
+        "limit_down": [9.18, 10.08],
+    }).write_parquet(tmp_path / "instruments" / "instruments.parquet")
+
+    d = date(2026, 12, 22)
+    df_e = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"], "date": [d, d],
+        "open": [10.0, 11.0], "high": [10.5, 11.5], "low": [9.8, 10.5], "close": [10.2, 11.2],
+        "volume": [100000.0, 200000.0], "amount": [1020000.0, 2240000.0],
+        "raw_close": [10.2, 11.2], "raw_high": [10.5, 11.5], "raw_low": [9.8, 10.5],
+        "turnover_rate": [0.03, 0.10],
+        "consecutive_limit_ups": pl.Series([0, 0], dtype=pl.UInt32),
+        "consecutive_limit_downs": pl.Series([0, 0], dtype=pl.UInt32),
+    })
+    enr_p = tmp_path / "kline_daily_enriched" / f"date={d.isoformat()}"
+    enr_p.mkdir(parents=True)
+    df_e.write_parquet(enr_p / "part.parquet")
+    daily_p = tmp_path / "kline_daily" / f"date={d.isoformat()}"
+    daily_p.mkdir(parents=True)
+    df_e.select(["symbol", "date", "open", "high", "low", "close", "volume", "amount"]).write_parquet(daily_p / "part.parquet")
+
+    out_dir = tmp_path / "worker_out"
+    out_dir.mkdir()
+    _enriched_warmup_worker(str(tmp_path), str(out_dir))
+    got = pl.read_ipc(out_dir / "today.ipc")
+    for col in ("turnover_rate", "consecutive_limit_ups", "signal_limit_up"):
+        assert col in got.columns, f"子进程预热结果缺少 {col}（instruments 未加载导致静默跳过）"
+    assert got.filter(pl.col("turnover_rate") > 0).height == 2
+
+
+def test_data_status_instruments_count_excludes_crypto(tmp_path):
+    from app.api.data import _count_instruments_symbols, _safe_aggregate_instruments
+
+    store = DataStore(tmp_path)
+    repo = KlineRepository(store)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ", "BTCUSDT.CRYPTO"],
+        "name": ["浦发银行", "平安银行", "BTC"],
+        "code": ["600000", "000001", "BTC"],
+        "exchange": ["SH", "SZ", "BINANCE"],
+        "market": ["cn", "cn", "crypto"],
+        "as_of": [date(2026, 12, 22)] * 3,
+    }).write_parquet(tmp_path / "instruments" / "instruments.parquet")
+    store._register_views()
+    assert _count_instruments_symbols(repo) == 2
+    agg = _safe_aggregate_instruments(repo)
+    assert agg is not None and agg["symbols_covered"] == 2 and agg["rows"] == 2

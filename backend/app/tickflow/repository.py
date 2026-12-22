@@ -72,7 +72,7 @@ _MINUTE_COLS = [
     ("volume", "DOUBLE"), ("amount", "DOUBLE"),
 ]
 _ADJ_COLS = [("symbol", "VARCHAR"), ("trade_date", "DATE"), ("ex_factor", "DOUBLE")]
-_INST_COLS = [("symbol", "VARCHAR"), ("name", "VARCHAR"), ("code", "VARCHAR"), ("exchange", "VARCHAR")]
+_INST_COLS = [("symbol", "VARCHAR"), ("name", "VARCHAR"), ("code", "VARCHAR"), ("exchange", "VARCHAR"), ("market", "VARCHAR")]
 _INST_IDX_COLS = _INST_COLS + [("asset_type", "VARCHAR")]
 
 # 视图名 → (相对 data_dir 的 parquet glob, 空目录兜底 schema)。
@@ -355,9 +355,14 @@ def _enriched_warmup_worker(data_dir_str: str, out_dir_str: str) -> None:
     store = DataStore(Path(data_dir_str))
     repo = KlineRepository(store)
     try:
+        repo.refresh_instruments_cache()
         repo._refresh_enriched_inline()
         latest = repo._enriched_cache_date
         df_today = repo._enriched_cache
+        if df_today is not None and not df_today.is_empty():
+            missing_req = [c for c in ("turnover_rate", "consecutive_limit_ups") if c not in df_today.columns]
+            if missing_req:
+                raise RuntimeError(f"enriched 子进程预热缺少必要存储列: {missing_req}")
         has_cache = df_today is not None and not df_today.is_empty()
         if has_cache:
             df_today.write_ipc(out_dir / "today.ipc")
@@ -844,7 +849,7 @@ class KlineRepository:
                 df_hist = lf.select(read_cols).collect()
                 logger.info("enriched refresh step done: collect history rows=%d (%.2fs)", len(df_hist), time.perf_counter() - step)
                 if not df_hist.is_empty():
-                    instruments = self._instruments_cache if self._instruments_cache is not None else pl.DataFrame()
+                    instruments = self.get_instruments_asset('stock', 'cn')
 
                     step = time.perf_counter()
                     logger.info("enriched refresh step start: compute indicators")
