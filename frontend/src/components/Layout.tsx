@@ -441,20 +441,25 @@ export function Layout() {
     : null
   const realtimeToggleDisabled = toggleQuote.isPending || isPaused
   const realtimeActive = realtimeEnabled && isRunning && isTrading
+  const hasRealtimeFetchError = Boolean(realtimeEnabled && quoteStatus?.last_error && (quoteStatus?.consecutive_failures ?? 0) > 0)
   const realtimeStatusLabel = toggleQuote.isPending
     ? '正在更新'
     : isPaused
       ? '同步期间暂停'
-      : realtimeActive
-        ? '运行中'
-        : realtimeEnabled
-          ? (isTrading ? '正在连接' : '等待交易时段')
-          : '已关闭'
-  const realtimeStatusClass = realtimeActive
-    ? 'text-accent'
-    : realtimeEnabled || isPaused
-      ? 'text-warning/80'
-      : 'text-muted'
+      : hasRealtimeFetchError
+        ? '拉取异常'
+        : realtimeActive
+          ? '运行中'
+          : realtimeEnabled
+            ? (isTrading ? '正在连接' : '等待交易时段')
+            : '已关闭'
+  const realtimeStatusClass = hasRealtimeFetchError
+    ? 'text-danger'
+    : realtimeActive
+      ? 'text-accent'
+      : realtimeEnabled || isPaused
+        ? 'text-warning/80'
+        : 'text-muted'
   const realtimeIndicatorClass = realtimeActive
     ? 'bg-accent animate-pulse'
     : realtimeEnabled || isPaused
@@ -549,7 +554,12 @@ export function Layout() {
         return
       }
     }
-    await toggleQuote.mutateAsync(enabled)
+    try {
+      await toggleQuote.mutateAsync(enabled)
+    } catch {
+      // HTTP 错误详情 toast 已由 request 层统一弹出
+      return
+    }
     // 仅在交易时段立即获取一次行情
     if (enabled && isTrading) {
       api.intradayRefresh().catch(() => {})
@@ -908,6 +918,15 @@ export function Layout() {
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
         className="h-full overflow-auto scrollbar-gutter-stable"
       >
+        {hasRealtimeFetchError && (
+          <div
+            role="alert"
+            className="mx-4 mt-3 rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+          >
+            实时行情拉取失败（连续失败 {quoteStatus?.consecutive_failures ?? 1} 次）：{quoteStatus?.last_error}
+            。当前页面行情可能未更新，可在「数据」页检查实时数据源或关闭实时开关。
+          </div>
+        )}
         {streamStatus === 'reconnecting' && (
           <div
             role="status"

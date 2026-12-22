@@ -865,6 +865,20 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
         _sync_depth_polling(False)
         return {"realtime_quotes_enabled": False, "realtime_allowed": True, "mode": "watchlist", "error": "watchlist_empty"}
 
+    # 自定义实时源开启前做真实探测：拉不到行情就不假开启，返回明确原因给前端提示
+    if req.realtime_quotes_enabled and qs and hasattr(qs, "probe_realtime"):
+        if preferences.get_realtime_data_provider() != "tickflow":
+            probe_ok, probe_err = qs.probe_realtime()
+            if not probe_ok:
+                preferences.save({"realtime_quotes_enabled": False})
+                qs.disable()
+                _sync_depth_polling(False)
+                return {
+                    "realtime_quotes_enabled": False,
+                    "realtime_allowed": allowed,
+                    "error": probe_err or "实时行情连接探测失败",
+                }
+
     preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
     if qs:
         if req.realtime_quotes_enabled:

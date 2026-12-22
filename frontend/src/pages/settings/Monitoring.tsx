@@ -123,18 +123,13 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   }, [qc])
 
   const handleToggleQuote = useCallback(async (enabled: boolean) => {
-    const res = await toggleQuote.mutateAsync(enabled)
-    qc.invalidateQueries({ queryKey: QK.preferences })
-    qc.invalidateQueries({ queryKey: QK.quoteStatus })
-    // 后端拒绝开启时开关会回弹, 这里把原因说出来 (此前静默回弹, 用户无感知)
-    if (enabled && res && res.realtime_quotes_enabled === false) {
-      if (res.error === 'watchlist_empty') {
-        toast('自选实时模式需要先在「自选」页添加标的', 'error')
-      } else if (res.realtime_allowed === false) {
-        toast('当前档位不支持实时行情：未配置 TickFlow Key 时仅支持历史日K。在「凭据与能力」配置 Key 后，免费档可开启自选股实时。', 'error')
-      }
+    try {
+      // 结果/失败原因 toast 由共享 hook useToggleRealtimeQuotes 与 request 层统一处理
+      await toggleQuote.mutateAsync(enabled)
+    } catch {
+      // request 层已弹出 HTTP 错误详情
     }
-  }, [toggleQuote, qc])
+  }, [toggleQuote])
 
   const toggleSidebarIndex = useCallback((symbol: string, visible: boolean) => {
     const selected = new Set(sidebarIndexSymbols)

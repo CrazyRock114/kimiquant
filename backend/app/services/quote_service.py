@@ -253,6 +253,9 @@ class QuoteService:
         self._symbol_count: int = 0
         self._index_symbol_count: int = 0
         self._etf_symbol_count: int = 0
+        self._last_error: str | None = None
+        self._last_error_at: float | None = None
+        self._consecutive_failures: int = 0
         self._index_quotes_cache: pl.DataFrame | None = None
         self._intraday_signal_evaluator = IntradaySignalEvaluator()
         self._intraday_signal_bucket: dict[str, str] = {}
@@ -561,7 +564,41 @@ class QuoteService:
             "final_sync_done": final_done,
             "final_sync_failed": final_failed,
             "last_fetch_ms": round(self._fetched_at, 0) if self._fetched_at else None,
+            "last_error": self._last_error,
+            "last_error_at": round(self._last_error_at, 0) if self._last_error_at else None,
+            "consecutive_failures": self._consecutive_failures,
         }
+
+    def _record_fetch_ok(self) -> None:
+        with self._lock:
+            self._last_error = None
+            self._consecutive_failures = 0
+
+    def _record_fetch_error(self, msg: str) -> None:
+        with self._lock:
+            self._last_error = (msg or "未知错误")[:500]
+            self._last_error_at = time.time() * 1000
+            self._consecutive_failures += 1
+
+    def probe_realtime(self) -> tuple[bool, str | None]:
+        """开启实时前的轻量连接探测：自定义源用 provider 自带探测或试拉一次验证非空。"""
+        from app.data_providers import custom as custom_sources
+        from app.services import preferences
+
+        provider_name = preferences.get_realtime_data_provider()
+        if provider_name == "tickflow":
+            return True, None
+        if not custom_sources.provider_has_dataset(provider_name, "realtime"):
+            return False, f"实时数据源 '{provider_name}' 不支持实时行情数据集"
+        provider = custom_sources.get_provider(provider_name)
+        custom_probe = getattr(provider, "probe_realtime", None)
+        try:
+            if callable(custom_probe):
+                return custom_probe()
+            ok = self._fetch_quotes()
+            return (True, None) if ok else (False, self._last_error or "行情拉取未获取到有效数据")
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
 
     def refresh(self) -> dict:
         """手动触发一次行情拉取。"""
@@ -595,6 +632,7 @@ class QuoteService:
                         logger.debug("非轮询阶段(%s), 跳过行情轮询", phase)
             except Exception as e:  # noqa: BLE001
                 logger.warning("行情轮询异常: %s", e)
+                self._record_fetch_error(str(e))
 
             waited = 0.0
             while self._running and self._enabled and waited < self._interval:
@@ -627,6 +665,7 @@ class QuoteService:
                     records = custom_sources.get_provider(provider_name).get_realtime()
                 except Exception as e:  # noqa: BLE001
                     logger.warning("自定义实时行情拉取失败: %s", e)
+                    self._record_fetch_error(f"{provider_name}: {e}")
                     return
                 self._process_full_market_records(records, t0=t0, now_ts=now_ts)
                 return
@@ -637,6 +676,7 @@ class QuoteService:
         tf = get_paid_realtime_client()
         if tf is None:
             logger.warning("实时行情拉取失败:未配置付费服务器 API Key")
+            self._record_fetch_error("未配置付费服务器 API Key，且当前实时源回退到了 TickFlow")
             return
         t0 = time.perf_counter()
         now_ts = time.perf_counter()
@@ -735,6 +775,7 @@ class QuoteService:
 
         if not records:
             logger.warning("行情数据为空")
+            self._record_fetch_error("实时行情源返回 0 条有效行情")
             return
 
         index_records = [r for r in records if r.get("symbol") in all_index_symbols]
@@ -755,9 +796,12 @@ class QuoteService:
             self._symbol_count = len(stock_records)
             self._index_symbol_count = len(index_records)
             self._etf_symbol_count = len(etf_records)
-            self._index_quotes_cache = self._build_index_quotes(index_records)
+            # 自定义实时源未提供指数行情时保留既有指数缓存，不用空表覆盖
+            if index_records:
+                self._index_quotes_cache = self._build_index_quotes(index_records)
 
         _persist_last_fetch(fetched_at)
+        self._record_fetch_ok()
         logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
 
         # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
