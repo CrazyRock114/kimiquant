@@ -33,8 +33,29 @@ _TOKEN_BYTES = 32
 SESSION_TTL = 30 * 24 * 3600
 
 _lock = threading.Lock()
-# 内存中的有效会话: { token: expire_ts }。进程重启后从磁盘恢复。
+# 内存中的有效会话: { sha256(token): expire_ts }。磁盘 auth.json 同样只存哈希，防文件泄露直接冒用。
 _sessions: dict[str, float] = {}
+_disk_sig: tuple[int, int] | None = None
+_last_disk_check: float = 0.0
+_DISK_SYNC_INTERVAL = 2.0  # 秒: 跨进程改密/登出最迟 2 秒内对在线内存会话生效
+
+
+def _token_key(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _is_hex64(s: str) -> bool:
+    return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
+
+
+def _normalize_disk_sessions(raw: dict, now: float) -> dict[str, float]:
+    """把磁盘 sessions（新格式哈希 key / 兼容旧格式明文 key）归一化为哈希 key，剔除过期项。"""
+    out: dict[str, float] = {}
+    for k, exp in (raw or {}).items():
+        if isinstance(exp, (int, float)) and exp > now and isinstance(k, str) and k:
+            key = k if _is_hex64(k) else _token_key(k)
+            out[key] = exp
+    return out
 
 # 「是否已设密码」缓存: 每个 /api/ 请求都要判定, auth_middleware 原先每次 read_text
 # 磁盘 (阻塞事件循环)。此处懒加载缓存, set_password 后失效重算 (仍返回最新真值)。
@@ -104,8 +125,8 @@ def is_configured() -> bool:
 
 
 def set_password(password: str) -> None:
-    """设置/修改访问密码。清空所有现有会话(强制重新登录)。"""
-    global _configured_cache
+    """设置/修改访问密码。清空所有现有会话(强制重新登录，跨进程在线会话也会同步失效)。"""
+    global _configured_cache, _disk_sig, _last_disk_check
     if len(password) < 6:
         raise ValueError("密码至少 6 位")
     salt_hex, hash_hex = _hash_password(password)
@@ -117,6 +138,8 @@ def set_password(password: str) -> None:
             "updated_at": int(time.time()),
             "sessions": {},  # 清空持久化会话
         })
+        _disk_sig = _current_file_sig()
+        _last_disk_check = time.monotonic()
     _configured_cache = None  # 失效缓存, 下次 is_configured 重读最新真值
     logger.info("access password set")
 
@@ -157,8 +180,17 @@ def bootstrap_from_env() -> bool:
         return False
 
 
+def _current_file_sig() -> tuple[int, int] | None:
+    try:
+        st = _path().stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def verify_and_create_session(password: str) -> str | None:
     """验证密码, 成功则创建会话并返回 token, 失败返回 None。"""
+    global _disk_sig, _last_disk_check
     d = _load()
     if not d.get("password_hash"):
         return None
@@ -167,52 +199,76 @@ def verify_and_create_session(password: str) -> str | None:
     token = _secrets.token_urlsafe(_TOKEN_BYTES)
     expire = time.time() + SESSION_TTL
     with _lock:
-        _sessions[token] = expire
+        # 先合并其他进程刚写入的未过期会话，避免单进程覆盖互相踢下线
+        disk_sessions = _normalize_disk_sessions(_load().get("sessions") or {}, time.time())
+        for k, exp in disk_sessions.items():
+            if exp >= _sessions.get(k, 0):
+                _sessions[k] = exp
+        _sessions[_token_key(token)] = expire
         _persist_sessions_locked()
+        _disk_sig = _current_file_sig()
+        _last_disk_check = time.monotonic()
     return token
 
 
 def revoke_session(token: str) -> None:
     """注销会话(登出)。"""
+    global _disk_sig, _last_disk_check
+    if not token:
+        return
     with _lock:
-        _sessions.pop(token, None)
+        _sessions.pop(_token_key(token), None)
         _persist_sessions_locked()
+        _disk_sig = _current_file_sig()
+        _last_disk_check = time.monotonic()
 
 
 def is_valid_session(token: str) -> bool:
-    """检查会话是否有效(存在且未过期)。过期则清理。"""
+    """检查会话是否有效(存在且未过期)。节流感知其他进程的改密/登出写盘。"""
+    global _disk_sig, _last_disk_check
     if not token:
         return False
+    now_mono = time.monotonic()
     with _lock:
-        expire = _sessions.get(token)
+        if now_mono - _last_disk_check >= _DISK_SYNC_INTERVAL:
+            _last_disk_check = now_mono
+            sig = _current_file_sig()
+            if sig != _disk_sig:
+                now = time.time()
+                disk_map = _normalize_disk_sessions(_load().get("sessions") or {}, now)
+                _sessions.clear()
+                _sessions.update(disk_map)
+                _disk_sig = sig
+        key = _token_key(token)
+        expire = _sessions.get(key)
         if expire is None:
             return False
         if time.time() > expire:
-            _sessions.pop(token, None)
+            _sessions.pop(key, None)
             _persist_sessions_locked()
             return False
         return True
 
 
 def _persist_sessions_locked() -> None:
-    """把当前内存会话写回 auth.json(需持锁调用)。"""
+    """把当前内存会话写回 auth.json(需持锁调用)，只存哈希后的 token key。"""
     d = _load()
-    d["sessions"] = {t: exp for t, exp in _sessions.items()}
+    now = time.time()
+    d["sessions"] = {k: exp for k, exp in _sessions.items() if exp > now}
     _save(d)
 
 
 def _restore_sessions() -> None:
-    """启动时从 auth.json 恢复未过期会话(支持进程重启不丢登录态)。"""
+    """启动时从 auth.json 恢复未过期会话(支持进程重启不丢登录态，兼容旧明文 key 迁移为哈希)。"""
+    global _disk_sig, _last_disk_check
     with _lock:
         d = _load()
         now = time.time()
-        saved = d.get("sessions") or {}
-        for token, expire in saved.items():
-            if isinstance(expire, (int, float)) and expire > now:
-                _sessions[token] = expire
-        if len(_sessions) != len(saved):
-            # 有过期会话被清理, 落盘一次
-            _persist_sessions_locked()
+        raw = d.get("sessions") or {}
+        _sessions.clear()
+        _sessions.update(_normalize_disk_sessions(raw, now))
+        _disk_sig = _current_file_sig()
+        _last_disk_check = time.monotonic()
 
 
 # 模块加载时恢复会话

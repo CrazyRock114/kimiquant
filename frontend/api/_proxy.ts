@@ -22,6 +22,12 @@ export async function proxy(req: Request, targetPath: string, search?: string): 
   const headers = new Headers(req.headers)
   for (const h of HOP_BY_HOP) headers.delete(h)
   headers.set('ngrok-skip-browser-warning', 'true')
+  // 防客户端伪造 X-Forwarded-For 最左值：优先使用 Vercel 边缘写入的不可伪造请求头重建 XFF
+  const vercelClientIp =
+    req.headers.get('x-vercel-forwarded-for') ?? req.headers.get('x-real-ip')
+  if (vercelClientIp) headers.set('x-forwarded-for', vercelClientIp)
+  else headers.delete('x-forwarded-for')
+  headers.delete('x-real-ip')
 
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD'
   try {

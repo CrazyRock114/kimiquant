@@ -182,6 +182,10 @@ def login(req: LoginIn, request: Request, response: Response) -> dict:
 
     _clear_login_fails(ip)
     # HttpOnly: 防 XSS 窃取; SameSite=Lax: 防 CSRF; Path=/: 全站生效
+    # HTTPS（含 ngrok/Vercel 经 X-Forwarded-Proto=https 转发）必须带 Secure，防 HTTP 明文跳转泄露会话；
+    # 纯 HTTP 本机/内网访问保留 False 以便 Cookie 能正常写入。
+    fwd_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    is_https = request.url.scheme == "https" or fwd_proto == "https"
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
@@ -189,7 +193,7 @@ def login(req: LoginIn, request: Request, response: Response) -> dict:
         httponly=True,
         samesite="lax",
         path="/",
-        secure=False,  # 自托管可能无 HTTPS, 不强制 secure(建议反代加 HTTPS)
+        secure=is_https,
     )
     return {"ok": True, "authenticated": True}
 

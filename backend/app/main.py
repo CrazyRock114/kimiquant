@@ -378,9 +378,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS: 允许局域网访问 (自托管场景, 放开所有来源)
-# 注: allow_credentials=True 与 allow_origins=['*'] 不能共存 (浏览器规范),
-# 本项目认证走 header (API Key), 不依赖 cookie, 故关闭 credentials 换取通配来源。
+# CORS: 认证使用 HttpOnly Cookie + SameSite=Lax（见 api/auth.py）。跨域带凭证请求由
+# allow_credentials=False 与浏览器 SameSite=Lax 共同阻止；allow_origins=['*'] 仅放行
+# 不带凭证的跨域预检（兼容局域网 IP 直接访问），不要误认为认证不依赖 cookie。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -397,14 +397,23 @@ app.add_middleware(
 #   1. 未设密码 + 本机/内网 → 放行(让本机用户访问面板 + 调 /api/auth/setup 设密码)
 #   2. 未设密码 + 公网       → 拒绝(403, 防裸奔也防抢占; 引导本机设密码)
 #   3. 已设密码              → 检查 session, 无效则 401(前端跳登录)
-# 白名单: /api/auth/* (设密码/登录本身)、/health 等探活。
+# 白名单: /api/auth/* (设密码/登录本身)、/health 等探活。API 文档在已设密码时要求登录。
 _AUTH_WHITELIST_PREFIX = ("/api/auth/",)
-_AUTH_WHITELIST_EXACT = ("/health", "/api/health", "/openapi.json", "/docs", "/redoc")
+_AUTH_WHITELIST_EXACT = ("/health", "/api/health")
+_DOC_PATHS = ("/openapi.json", "/docs", "/redoc")
 
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     path = request.url.path
+    if path in _DOC_PATHS:
+        from app.services import auth as auth_service
+        if not auth_service.is_configured():
+            return await call_next(request)
+        token = request.cookies.get(auth_api.COOKIE_NAME)
+        if token and auth_service.is_valid_session(token):
+            return await call_next(request)
+        return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期"})
     # 仅 /api/ 走认证; 静态资源(前端页面/assets)放行, 由前端处理跳转
     if not path.startswith("/api/"):
         return await call_next(request)
@@ -492,11 +501,9 @@ if _static.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):  # noqa: ARG001
-        """所有未匹配路径回退到 index.html — React Router 接管。
-
-        index.html 禁止缓存 (Cache-Control: no-store), 确保浏览器每次拿到
-        最新版本引用的 JS/CSS 文件名 (assets 带 hash, 可长缓存)。
-        """
+        """前端路由回退到 index.html；未注册的 /api/* 路径返回 404 JSON（不返回 HTML 混淆调用方）。"""
+        if full_path == "api" or full_path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "接口不存在"})
         index = _static / "index.html"
         if index.exists():
             return FileResponse(
